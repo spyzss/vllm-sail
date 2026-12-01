@@ -443,21 +443,19 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     )
     assert f"|| '{image}'" in build_image
     assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build_image
-    for field, secret in (
-        ("username", "ci_registry_username"),
-        ("password", "ci_registry_token"),
-    ):
-        credentials = build["container"]["credentials"][field]
-        assert "github.repository == 'vllm-project/vllm-sail'" in credentials
-        assert (
-            "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')"
-            in credentials
-        )
-        assert (
-            f"(inputs.build_image == '' || inputs.build_image == '{image}')"
-            in credentials
-        )
-        assert f"&& secrets.{secret} || ''" in credentials
+    credentials = build["container"]["credentials"]
+    assert "github.repository == 'vllm-project/vllm-sail'" in credentials
+    assert (
+        "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')"
+        in credentials
+    )
+    assert (
+        f"(inputs.build_image == '' || inputs.build_image == '{image}')" in credentials
+    )
+    for secret in ("ci_registry_username", "ci_registry_token"):
+        assert f"secrets.{secret} != ''" in credentials
+        assert f"toJSON(secrets.{secret})" in credentials
+    assert credentials.endswith("|| fromJSON('{}') }}")
     assert "ci_registry_" not in str(build["env"])
     assert "ci_registry_" not in str(build["steps"])
     build_step = next(
