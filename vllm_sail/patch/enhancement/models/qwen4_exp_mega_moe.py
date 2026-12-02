@@ -23,22 +23,36 @@ per-parameter MoE loader, so the patch attaches a small
 ``load_weights`` that maps ``<id>.gate_proj.weight`` onto
 ``w13_/w2_`` shards (the same mapping DeepSeek V4 builds by hand).
 
-v1 rejections: EPLB (W4A8 rebalancing changes the kernel's captured inverse
-weight scale), MoE/HC sequence parallelism (the HC-SP path reads
-``experts.moe_config``, which the mega experts do not expose — the kernel's
-routed output is already complete per rank), and TP > 1. Speculative decoding
-(MTP) is supported: the MegaMoE kernel treats tokens as opaque rows and the
-verify batch's amplified row count stays within ``max_num_batched_tokens``.
-``mtp.py`` imports the class by value, but the class-attribute patches mutate
-the shared class object, so the draft model sees them automatically.
+v2: TP > 1 is supported through HC sequence parallelism. The EP combine
+inside the megakernel returns the complete routed output for every input
+token on every EP rank, and the shared expert is replicated (``disable_tp``)
+so its output is complete too; the decoder layer's HC-SP path then slices
+the block output with ``sp_shard`` (``experts.moe_config`` exposes
+``skip_final_all_reduce=False``). MoE sequence parallelism (token-sharded
+input via ``already_sequence_parallel=True``) also works: the kernel returns
+complete outputs for the local token shard.
+
+Speculative decoding (MTP) is supported: the MegaMoE kernel treats tokens
+as opaque rows and the verify batch's amplified row count stays within
+``max_num_batched_tokens``. ``mtp.py`` imports the class by value, but the
+class-attribute patches mutate the shared class object, so the draft model
+sees them automatically.
+
+v2 rejections: EPLB (W4A8 rebalancing changes the kernel's captured inverse
+weight scale). ``mtp.py`` imports the class by value, but the
+class-attribute patches mutate the shared class object, so the draft model
+sees them automatically.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import torch
 from vllm.distributed import (
     get_ep_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
 )
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
@@ -49,6 +63,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
 )
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.models.qwen4_exp.common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
 )
@@ -122,6 +137,10 @@ def _make_expert_load_weights(experts):
         "Qwen4Exp has no upstream MegaMoE branch; on PPU with "
         "--moe-backend deep_gemm_mega_moe and EP on, build the SAIL "
         "PPUDeepGemmMegaMoEExperts instead of the FusedMoEFactory runner. "
+        "TP>1 rides HC sequence parallelism: the experts expose "
+        "moe_config.skip_final_all_reduce=False so the layer slices the "
+        "already-complete EP combine output with sp_shard, and the shared "
+        "expert is replicated (disable_tp) to keep per-rank outputs exact. "
         "The qwen4-max MXFP4 checkpoint (1x32 UE8M0, verified m890-57) "
         "loads through the experts' shard-id weight loader."
     ),
@@ -157,24 +176,6 @@ def moe_block_init(
                 "rebalancing can change the inverse weight scale captured "
                 "by the kernel."
             )
-        if parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp MegaMoE does not support MoE sequence parallelism "
-                "in v1."
-            )
-        if is_hc_sequence_parallel_enabled(vllm_config):
-            raise NotImplementedError(
-                "Qwen4Exp MegaMoE does not support HC sequence parallelism "
-                "in v1: the HC-SP reduce path reads experts.moe_config, "
-                "which the mega experts do not expose."
-            )
-        if get_tensor_model_parallel_world_size() > 1:
-            raise NotImplementedError(
-                "Qwen4Exp MegaMoE requires TP=1 in v1; TP2 additionally "
-                "triggers the framework MoE sequence-parallel path, whose "
-                "reduce semantics read experts.moe_config, which the mega "
-                "experts do not expose."
-            )
         # Speculative decoding is allowed: the MegaMoE kernel treats tokens
         # as opaque rows, so the draft/verify paths work unchanged. The
         # verify batch's amplified row count (batch * (num_spec_tokens + 1))
@@ -199,14 +200,24 @@ def moe_block_init(
     config = vllm_config.model_config.hf_text_config
     torch.nn.Module.__init__(self)
     self.prefix = prefix
-    self.tp_size = 1
+    self.tp_size = get_tensor_model_parallel_world_size()
+    # HC-SP: the decoder layer feeds this block token-sharded inputs and
+    # slices the output with sp_shard (skip_final_all_reduce=False) or hands
+    # them in already-sharded via already_sequence_parallel=True. MoE-SP
+    # (non-HC) additionally gates the forward with the same flag.
+    self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+    self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
     self.ep_group = get_ep_group().device_group
     self.ep_size = self.ep_group.size()
     self.ep_rank = get_ep_group().rank_in_group
     self.n_routed_experts = config.num_experts
-    self.is_sequence_parallel = False
     self.is_fused_shared_expert_enabled = False
-    self.replicate_shared_expert = False
+    # The shared expert is replicated under SP (disable_tp=True), matching
+    # upstream's replicate_shared_expert semantics; its output is then
+    # complete on every rank so no extra reduce is needed.
+    self.replicate_shared_expert = (
+        self.is_sequence_parallel or self.use_hc_sequence_parallel
+    )
     self.enable_eplb = False
 
     self.n_logical_experts = self.n_routed_experts
@@ -256,7 +267,9 @@ def moe_block_init(
             reduce_results=False,
             expert_gate=self.shared_expert_gate,
             is_sequence_parallel=False,
-            disable_tp=False,
+            # Replicated under SP: each rank computes the full shared output
+            # for its token shard, so the sum with routed output stays exact.
+            disable_tp=self.replicate_shared_expert,
             prefix=f"{prefix}.shared_expert",
         )
     else:
@@ -287,6 +300,12 @@ def moe_block_init(
     # AutoWeightsLoader delegates expert checkpoint tensors here; the mega
     # experts only expose the per-parameter shard-id loader.
     self.experts.load_weights = _make_expert_load_weights(self.experts)
+    # The decoder layer's HC-SP path reads this single field to decide how
+    # to slice the MoE output. The megakernel's EP combine already returns
+    # a complete output per input token on every rank (no TP all-reduce is
+    # ever issued by the experts), so the layer must slice rather than sum:
+    # skip_final_all_reduce=False routes it to sp_shard.
+    self.experts.moe_config = SimpleNamespace(skip_final_all_reduce=False)
     # PPU MODIFICATION: end
 
 
@@ -300,7 +319,9 @@ _upstream_init = getattr(moe_block_init, PATCH_MARKER)[_INIT_TARGET]
         "The mega experts consume explicit topk_weights/topk_ids instead of "
         "router_logits, and Qwen4Exp softmax routing cannot use bf16_mega_gate "
         "(sqrtsoftplus/sigmoid only). Route with the standard fused top-k, "
-        "then launch the MegaMoE experts with the shared expert attached."
+        "then launch the MegaMoE experts with the shared expert attached. "
+        "Under MoE-SP without HC-SP, chunk tokens before routing and "
+        "all-gather the complete local-shard outputs afterwards."
     ),
     affected_versions=_AFFECTED,
     remove_when=(
@@ -324,6 +345,17 @@ def moe_block_forward(
     num_tokens, hidden_dim = hidden_states.shape
     hidden_states = hidden_states.reshape(-1, hidden_dim)
 
+    # MoE-SP entry (non-HC): shard tokens before routing; the kernel's EP
+    # combine returns complete outputs for the local shard, which the
+    # layer-level all-gather at the end reassembles.
+    sp_entry = (
+        self.is_sequence_parallel
+        and not already_sequence_parallel
+        and not self.use_hc_sequence_parallel
+    )
+    if sp_entry:
+        hidden_states = sequence_parallel_chunk(hidden_states)
+
     router_logits = self.gate(hidden_states)
     if isinstance(router_logits, tuple):
         router_logits = router_logits[0]
@@ -340,6 +372,11 @@ def moe_block_forward(
         topk_ids,
         self.shared_expert,
     )
+
+    if sp_entry:
+        final_hidden_states = tensor_model_parallel_all_gather(
+            final_hidden_states, 0
+        )[:num_tokens]
     return final_hidden_states.view(orig_shape)
     # PPU MODIFICATION: end
 
