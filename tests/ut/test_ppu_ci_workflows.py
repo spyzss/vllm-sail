@@ -773,7 +773,7 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
     resolve_image = config["jobs"]["resolve-image"]
     assert resolve_image["runs-on"] == "ubuntu-latest"
     assert resolve_image["outputs"] == {
-        "build_image": "${{ steps.images.outputs.build_image }}",
+        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
         "allow_registry_credentials": (
             "${{ steps.images.outputs.allow_registry_credentials }}"
         ),

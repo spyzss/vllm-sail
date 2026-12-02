@@ -113,12 +113,7 @@ def main(argv=None) -> int:
         "--github-output",
         type=Path,
         default=None,
-        help="Append image settings to a GITHUB_OUTPUT file",
-    )
-    parser.add_argument(
-        "--default-build-image",
-        type=validate_runtime_image,
-        help="Export an explicit build_image and use it for registry authorization",
+        help="Append runtime_image=<ref> to a GITHUB_OUTPUT file",
     )
     parser.add_argument(
         "--build-image-override",
@@ -143,12 +138,9 @@ def main(argv=None) -> int:
     runtime_image = str(config["runtime_image"])
     if args.github_output is not None:
         _append_kv(args.github_output, "runtime_image", runtime_image)
-        build_image = args.default_build_image or runtime_image
-        if args.default_build_image is not None:
-            _append_kv(args.github_output, "build_image", build_image)
         if args.build_image_override is not None:
             allow_creds = (
-                "true" if args.build_image_override in ("", build_image) else "false"
+                "true" if args.build_image_override in ("", runtime_image) else "false"
             )
             _append_kv(args.github_output, "allow_registry_credentials", allow_creds)
     if args.github_env is not None:

@@ -444,7 +444,7 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     resolve_job = workflow["jobs"]["resolve-image"]
     assert "if" not in resolve_job
     assert resolve_job["outputs"] == {
-        "build_image": "${{ steps.images.outputs.build_image }}",
+        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
         "allow_registry_credentials": (
             "${{ steps.images.outputs.allow_registry_credentials }}"
         ),
@@ -458,16 +458,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     load_step = next(
         step for step in resolve_job["steps"] if step.get("id") == "images"
     )
-    assert load_step["env"]["BUILD_IMAGE_OVERRIDE"] == "${{ inputs.build_image }}"
-    default_build_image = ppu_ci_images.validate_runtime_image(
-        load_step["env"]["DEFAULT_BUILD_IMAGE"]
-    )
-    assert default_build_image != image
-    assert '--default-build-image "$DEFAULT_BUILD_IMAGE"' in load_step["run"]
+    assert load_step["env"] == {"BUILD_IMAGE_OVERRIDE": "${{ inputs.build_image }}"}
     assert '--build-image-override "$BUILD_IMAGE_OVERRIDE"' in load_step["run"]
     build = workflow["jobs"]["build"]
     assert build["needs"] == "resolve-image"
-    resolved_ref = "needs.resolve-image.outputs.build_image"
+    resolved_ref = "needs.resolve-image.outputs.runtime_image"
     creds_ref = "needs.resolve-image.outputs.allow_registry_credentials == 'true'"
     build_image = build["container"]["image"]
     assert "inputs.build_image ||" in build_image
@@ -657,35 +652,6 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
         == 0
     )
     assert "allow_registry_credentials=false\n" in mismatch_out.read_text()
-
-    build_image = "registry.internal/team/wheel-builder:v1"
-    for index, (override, expected) in enumerate(
-        (
-            ("", "true"),
-            (build_image, "true"),
-            (checked_in_ref, "false"),
-            (build_image.replace(":v1", ":V1"), "false"),
-        )
-    ):
-        build_out = tmp_path / f"github_output_build_{index}"
-        assert (
-            ppu_ci_images.main(
-                [
-                    "--github-output",
-                    str(build_out),
-                    "--default-build-image",
-                    build_image,
-                    "--build-image-override",
-                    override,
-                ]
-            )
-            == 0
-        )
-        assert build_out.read_text() == (
-            f"runtime_image={checked_in_ref}\n"
-            f"build_image={build_image}\n"
-            f"allow_registry_credentials={expected}\n"
-        )
 
     valid_refs = [
         checked_in_ref,

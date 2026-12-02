@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      build_image: ${{ steps.images.outputs.build_image }}
+      runtime_image: ${{ steps.images.outputs.runtime_image }}
       allow_registry_credentials: ${{ steps.images.outputs.allow_registry_credentials }}
     steps:
       - name: Check out trusted CI image config
@@ -84,16 +84,14 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - name: Load default wheel build image
+      - name: Load default CI runtime image
         id: images
         if: github.event_name != 'pull_request'
         env:
-          DEFAULT_BUILD_IMAGE: download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f
           BUILD_IMAGE_OVERRIDE: ${{ inputs.build_image }}
         run: >-
           python3 -I scripts/ci/ppu_ci_images.py
           --github-output "$GITHUB_OUTPUT"
-          --default-build-image "$DEFAULT_BUILD_IMAGE"
           --build-image-override "$BUILD_IMAGE_OVERRIDE"
 
   build:
@@ -112,13 +110,13 @@ jobs:
       image: >-
         ${{ inputs.build_image ||
         (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
-        needs.resolve-image.outputs.build_image }}
+        needs.resolve-image.outputs.runtime_image }}
       # GitHub Actions requires every supplied credential field to be non-empty.
       credentials: >-
         ${{ github.repository == 'vllm-project/vllm-sail' &&
         (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
         needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
-        (inputs.build_image == '' || (needs.resolve-image.outputs.build_image != '' && inputs.build_image == needs.resolve-image.outputs.build_image)) &&
+        (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
         secrets.ci_registry_username != '' && secrets.ci_registry_token != '' &&
         fromJSON(format('{{"username":{0},"password":{1}}}',
         toJSON(secrets.ci_registry_username), toJSON(secrets.ci_registry_token))) ||
@@ -127,7 +125,7 @@ jobs:
       VLLM_SAIL_BUILD_IMAGE: >-
         ${{ inputs.build_image ||
         (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
-        needs.resolve-image.outputs.build_image }}
+        needs.resolve-image.outputs.runtime_image }}
       VLLM_REF: ${{ inputs.vllm_ref }}
       PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10' }}
       ARTIFACT_DIR: ${{ github.workspace }}/artifacts
