@@ -218,16 +218,18 @@ def test_explicit_cuda_requires_real_dispatch_kernel(gdn_provider, monkeypatch):
 
 
 @pytest.mark.upstream_source
-def test_explicit_pla_rejects_bf16_state_without_changing_cache_dtype(
+def test_explicit_pla_accepts_bf16_state_without_changing_cache_dtype(
     gdn_provider, monkeypatch
 ):
     f = gdn_provider
     f.config.state_dtype = "bf16"
     monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "pla")
-    with pytest.raises(ValueError, match="float32.*mamba-ssm-cache-dtype"):
-        f.layer(None, f.config)
+    # The pla k_last kernels accept a bf16 state pool (pla >= 1.1.0), so the
+    # explicit request must no longer be rejected.
+    layer = f.layer(None, f.config)
+    assert layer.gdn_decode_kernel == "pla"
     assert f.config.state_dtype == "bf16"
-    assert not f.calls
+    assert f.calls == ["pla probe"]
 
 
 @pytest.mark.upstream_source

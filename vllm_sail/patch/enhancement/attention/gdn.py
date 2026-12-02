@@ -160,13 +160,13 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     # PPU MODIFICATION: begin
 
     # PPU SAIL CUDA PLA fast path (VLLM_SAIL_USE_PLA); see sail_cuda_pla.py
-    # for the gating conditions. The packed CUDA kernel requires a float32
-    # ssm state pool, int32 state indices and K == V == 128; unsatisfied
-    # calls fall back to Triton.
+    # for the gating conditions. The packed CUDA kernel accepts a fp32 or bf16
+    # ssm state pool (pla >= 1.1.0), int32 state indices and K == V == 128;
+    # unsatisfied calls fall back to Triton.
     cuda_k_last_packed = get_sail_cuda_pla_k_last_packed()
     if (
         cuda_k_last_packed is not None
-        and initial_state.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.bfloat16)
         and ssm_state_indices.dtype == torch.int32
         and B > 0
         and K == 128
@@ -324,7 +324,7 @@ def fused_sigmoid_gating_delta_rule_update(
         cuda_k_last is not None
         and inplace_final_state
         and initial_state is not None
-        and initial_state.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.bfloat16)
         and ssm_state_indices is not None
         and ssm_state_indices.dtype == torch.int32
         and (

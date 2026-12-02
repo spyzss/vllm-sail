@@ -571,7 +571,7 @@ def test_gdn_decode_cuda_triton_parity(
         pytest.param(128, torch.float32, torch.int32, True, id="eligible"),
         pytest.param(64, torch.float32, torch.int32, False, id="head-dim-64"),
         pytest.param(256, torch.float32, torch.int32, False, id="head-dim-256"),
-        pytest.param(128, torch.bfloat16, torch.int32, False, id="bf16-state-pool"),
+        pytest.param(128, torch.bfloat16, torch.int32, True, id="bf16-state-pool"),
         pytest.param(128, torch.float32, torch.int64, False, id="int64-indices"),
     ],
 )
@@ -585,7 +585,7 @@ def test_gdn_decode_dispatch_gating(
     """A spy on the PLA handle proves which kernel the wrapper dispatched to.
 
     This is the real-machine counterpart of the capability matrix: the CUDA
-    fast path requires an fp32 state pool, int32 slot indices and
+    fast path accepts an fp32 or bf16 state pool, int32 slot indices and
     ``K == V == 128``; anything else must reach the Triton kernel.
     """
     real = pla_decode.get_sail_cuda_pla_k_last()
