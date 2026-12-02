@@ -88,6 +88,45 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
         )
 
 
+def test_decode_uses_the_dp_ep_preset_with_rank_local_shapes(tmp_path, modules):
+    recipe, runner = modules
+    policy = recipe._load_yaml(POLICY)
+    policy["tiers"]["light_perf"] = {
+        "preset": "decode",
+        "groups": {
+            "decode": {
+                "max_model_len": 4224,
+                "max_num_batched_tokens": 8192,
+                "max_num_seqs": 32,
+                "cases": ["decode_128=128*1@4097", "decode_256=256*1@4097"],
+            }
+        },
+    }
+    policy_path = tmp_path / "decode.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
+    resolved = recipe.resolve_recipe(
+        ROOT / policy["recipe"], policy_path=policy_path, tier="light_perf"
+    )
+    argv = runner.commands(
+        resolved, policy["tiers"]["light_perf"]["groups"], tmp_path, tmp_path
+    )["decode"]
+    assert resolved["dp_size"] == resolved["ppu_count"] == 8
+    assert "--nproc-per-node=8" in argv
+    assert argv[argv.index("--data-parallel-size") + 1] == "8"
+    assert argv[argv.index("--all2all-backend") + 1] == "deepep_low_latency"
+    assert "--enable-expert-parallel" in argv
+    assert "--speculative-config" not in argv
+    assert "--max-num-seqs=32" in argv
+    assert [argv[i + 1] for i, flag in enumerate(argv) if flag == "--case"] == [
+        "decode_128=16*1@4097",
+        "decode_256=32*1@4097",
+    ]
+
+    policy["tiers"]["light_perf"].pop("preset")
+    with pytest.raises(recipe.ValidationError, match=r"requires DP\+EP"):
+        recipe.validate_policy_structure(policy, context="light_perf")
+
+
 def test_snapshot_provenance_supports_commit_and_local_cache_ref(tmp_path, modules):
     recipe, runner = modules
     snapshots = tmp_path / "snapshots"
@@ -117,6 +156,8 @@ def test_result_validation_and_comparison(tmp_path, modules):
     rank = {
         "finite": True,
         "routing": "zipf",
+        "num_tokens": 4096,
+        "timing_scope": "target_only",
         "latency_us": {
             "timer": "graph_events_rank_max",
             "median": 100,
@@ -147,17 +188,43 @@ def test_result_validation_and_comparison(tmp_path, modules):
     }
 
 
-def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modules):
+@pytest.mark.parametrize(
+    "policy_key, baseline_us",
+    [
+        ("deepseek-v4.1-flash", 90),
+        ("minimax-m3", 100),
+        ("minimax-m3-mxfp4", 110),
+    ],
+)
+def test_run_uses_policy_baseline_despite_fingerprint_diff(
+    tmp_path, monkeypatch, modules, policy_key, baseline_us
+):
     recipe, runner = modules
-    policy = recipe._load_yaml(POLICY)
+    policy = recipe._load_yaml(POLICY.with_name(f"{policy_key}.yaml"))
+    policy["tiers"]["light_perf"] = recipe._load_yaml(POLICY)["tiers"]["light_perf"]
+    policy_path = tmp_path / f"{policy_key}.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
     baseline = json.loads(BASELINE.read_text())
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     for name in baseline["config"]["checkpoint_files_sha256"]:
         (checkpoint / name).write_bytes(b"{}\n")
-    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
-    baseline_path.parent.mkdir(parents=True)
-    runner.write_json(baseline_path, baseline)
+    baseline_dir = (tmp_path / BASELINE.relative_to(ROOT)).parent
+    baseline_dir.mkdir(parents=True)
+    for key, median in (
+        ("deepseek-v4.1-flash", 90),
+        ("minimax-m3", 100),
+        ("minimax-m3-mxfp4", 110),
+    ):
+        runner.write_json(
+            baseline_dir / f"{key}-light-perf.json",
+            {
+                **baseline,
+                "metrics": {
+                    name: {"median_us": median, "cv": 0} for name in baseline["metrics"]
+                },
+            },
+        )
     runner.write_json(tmp_path / "provenance.json", baseline["provenance"])
     image_stack = tmp_path / "image-stack.json"
     runner.write_json(
@@ -187,10 +254,14 @@ def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modu
     launch = Mock()
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "run_benchmark", launch)
-    monkeypatch.setattr(runner, "read_measurements", lambda *_: baseline["metrics"])
+    monkeypatch.setattr(
+        runner,
+        "read_measurements",
+        lambda *_: {name: {"median_us": 85, "cv": 0} for name in baseline["metrics"]},
+    )
     args = SimpleNamespace(
         recipe=ROOT / policy["recipe"],
-        policy=POLICY,
+        policy=policy_path,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
         capture_baseline=False,
@@ -206,6 +277,7 @@ def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modu
     assert {case["case"]: case["status"] for case in summary["cases"]} == dict.fromkeys(
         baseline["metrics"], "PASS"
     )
+    assert {case["baseline_us"] for case in summary["cases"]} == {baseline_us}
 
 
 @pytest.mark.parametrize("torch_differs", [False, True])
@@ -284,7 +356,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         "NOTIFY_LEGACY_RESULT": "skipped",
         "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"}]}',
         "NOTIFY_LEGACY_MATRIX": "",
-        "NOTIFY_LIGHT_PERF_SELECTED": "true",
+        "NOTIFY_LIGHT_PERF_MATRIX": '{"include":[{"key":"deepseek-v4.1-flash"},{"key":"decode-test"}]}',
     }.items():
         monkeypatch.setenv(key, value)
     assert runner.publish() == 0
@@ -311,7 +383,20 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     jobs = {
         recipe_job: JobExecution("success", 1, 201, 60),
         light_perf_job: JobExecution("failure", 1, 202, 720),
+        "Lightweight Performance Regression / Light perf decode-test": JobExecution(
+            "success", 1, 203, 300
+        ),
     }
+    artifact = tmp_path / "ppu-recipe-light_perf-decode-test-123-1"
+    artifact.mkdir()
+    runner.write_json(
+        artifact / "summary.json",
+        {
+            "status": "pass",
+            "failure_reason": "not_applicable",
+            "cases": [{"status": "PASS"}],
+        },
+    )
     monkeypatch.setattr(
         "ppu_notify_nightly.run_jobs",
         lambda expected: ({name: jobs[name] for name in expected}, 0),
@@ -321,6 +406,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     assert [(row["model"], row["status"]) for row in rows] == [
         ("atlas", "pass"),
         ("deepseek-v4.1-flash-light-perf", "fail"),
+        ("decode-test-light-perf", "pass"),
     ]
     markdown = make_payload(report, {}, 0, version="main")["markdown"]
     assert markdown["title"] == "[vllm-sail | main] PPU Nightly 晨报"
@@ -329,7 +415,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         in markdown["text"]
     )
     assert "actions/runs/123/job/202" in markdown["text"]
-    monkeypatch.setenv("NOTIFY_LIGHT_PERF_SELECTED", "")
+    monkeypatch.setenv("NOTIFY_LIGHT_PERF_MATRIX", "")
     assert collect(tmp_path)["results"] == rows[:1]
 
 
@@ -435,7 +521,12 @@ def test_nightly_attributes_light_perf_failures(tmp_path, modules, reason, phase
         artifact / "summary.json",
         {"status": "fail", "failure_reason": reason, "cases": []},
     )
-    assert light_perf_evidence(tmp_path, "123", 1) == ("fail", phase, None, None)
+    assert light_perf_evidence(tmp_path, "deepseek-v4.1-flash", "123", 1) == (
+        "fail",
+        phase,
+        None,
+        None,
+    )
 
 
 @pytest.mark.parametrize("launch_signal", [None, signal.SIGTERM, signal.SIGINT])
@@ -472,6 +563,8 @@ def test_light_perf_timeout_or_cancellation_stops_launcher(
     "models, scheduled, enabled, skip_build, light_perf",
     [
         ("light_perf:deepseek-v4.1-flash", False, False, False, True),
+        ("light_perf:minimax-m3-mxfp4", False, False, False, True),
+        ("light_perf:all", False, False, False, True),
         ("", True, False, False, False),
         ("", True, True, False, True),
         ("recipe:deepseek-v4.1-flash", False, False, False, False),
@@ -502,6 +595,17 @@ def test_nightly_selection(
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert (values.get("run_light_perf") == "true") is light_perf
+    if light_perf:
+        selected = values["light_perf_models"].split(",")
+        assert selected == [
+            entry["key"] for entry in json.loads(values["light_perf_matrix"])["include"]
+        ]
+        if not scheduled and models != "light_perf:all":
+            assert selected == [models.removeprefix("light_perf:")]
+        else:
+            assert "deepseek-v4.1-flash" in selected
+            assert "qwen3.8-27b" not in selected
+            assert "kimi-k2.6" not in selected
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and not values.get("run_recipe")
         assert values["full_run"] == "false"
@@ -567,5 +671,8 @@ def test_nightly_rejects_light_perf_when_target_has_no_policy_tier(tmp_path, sch
         "Light perf policy is unavailable for the selected target_ref"
         in selection.stderr
     )
-    assert "has no tier 'light_perf'" in selection.stderr
+    message = (
+        "no policy defines light_perf" if scheduled else "has no tier 'light_perf'"
+    )
+    assert message in selection.stderr
     assert not output.exists()

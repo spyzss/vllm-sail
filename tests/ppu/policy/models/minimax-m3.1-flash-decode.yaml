@@ -3,6 +3,16 @@ model_id: MiniMaxAI/MiniMax-M3.1-Flash
 recipe: tests/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml
 hardware: zhenwu_m890
 tiers:
+  light_perf:
+    preset: decode
+    groups:
+      decode:
+        max_model_len: 4224
+        max_num_batched_tokens: 8192
+        max_num_seqs: 32
+        cases:
+          - decode_128=128*1@4097
+          - decode_256=256*1@4097
   fast_sanity:
     dummy_weights: true
     layer_override: auto
