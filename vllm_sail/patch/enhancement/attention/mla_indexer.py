@@ -20,9 +20,9 @@ helpers, new parameters, refactors) cannot break this plugin.
 * Prefill chunking keeps upstream's FP32 budget. This is conservative for
   dense BF16 logits; the candidate-sparse backend already accounts for BF16
   in its split sequence lengths and must not have that saving applied twice.
-* PPU SM89 uses upstream's device-built varlen query rows and request IDs.
-  The SAIL adapter passes those expanded rows to its next_n=1 logits API.
-  Flattened device query lengths remain supported on legacy PPU too.
+* PPU MXFP4 uses upstream's SM100 varlen builder and its request IDs.
+  Legacy FP8/INT8 use upstream's non-varlen rows, including the SM90-style
+  flattening path for adaptive verification.
 * ``DeepseekV32IndexerMetadataBuilder.__init__`` delegates to upstream, then
   adds the fork's PPU-only state: ``indexer_n_head``/``indexer_q_head_dim``
   from the KV-cache spec, the SM count from PPU DeepGEMM, and the enlarged
@@ -48,14 +48,13 @@ import torch
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import indexer as _indexer_module
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerMetadataBuilder,
 )
 
 import vllm_sail.utils.deep_gemm as _ppu_deep_gemm
 from vllm_sail.patch.utils import patch, patch_value
 
-_AFFECTED = ">=0.32.0,<0.33.0"
 _MODULE = "vllm.v1.attention.backends.mla.indexer"
 
 #: Builder currently inside ``build``. The rebound paged-MQA-logits metadata
@@ -72,7 +71,6 @@ patch_value(
         "Fork constant: thread blocks per compute unit used by PPU DeepGEMM "
         "when sizing the fp4 indexer scheduler-metadata buffer."
     ),
-    affected_versions=_AFFECTED,
     remove_when="upstream defines the constant itself (patch_value becomes a no-op).",
 )
 
@@ -100,16 +98,13 @@ def _ppu_paged_metadata(
     if metadata_extra is None:
         # PPU declares PlatformEnum.CUDA, so upstream's decode build does reach
         # its is_cuda() block and calls this helper without metadata_extra.
-        # Derive the SAIL tuple from the builder inside build. The execution
-        # path regenerates the schedule after Q packing for graph replay.
+        # Derive the SAIL tuple from the builder inside build.
         # Every PPU-reachable call
         # site (build and update_draft_decode_metadata) runs behind a wrapper
         # that puts its builder on the stack.
         n_head = getattr(builder, "indexer_n_head", 0) if builder else 0
         if n_head > 0:
-            heads_per_token = (
-                context_lens.shape[1] if context_lens.dim() == 2 else 1
-            )
+            heads_per_token = context_lens.shape[1] if context_lens.dim() == 2 else 1
             metadata_extra = (
                 heads_per_token,
                 n_head,
@@ -120,10 +115,10 @@ def _ppu_paged_metadata(
                     else current_platform.fp8_dtype()
                 ),
             )
+    has_varlen_ids = indices is not None
     if metadata_extra is not None:
         # 4869f1e weighted metadata uses next_n=1; MXFP4 also needs request
-        # ownership. Compute regenerates the used schedule after packing Q so a
-        # graph replay also observes current contexts and padding lengths.
+        # ownership.
         batch = context_lens.shape[0]
         next_n = context_lens.shape[1] if context_lens.ndim == 2 else 1
         if weighted_fp4 and indices is None:
@@ -137,15 +132,29 @@ def _ppu_paged_metadata(
                 ).repeat_interleave(next_n)
         context_lens = context_lens.reshape(-1, 1).contiguous()
         metadata_extra = (1, *metadata_extra[1:])
-    # Legacy FP8/INT8 kernels do not accept request grouping. Their context
-    # and block-table rows are still expanded per query by compute.
+    # Legacy FP8/INT8 kernels do not accept request grouping.
     if not weighted_fp4:
         indices = None
     if metadata_extra is None:
         raise ValueError("SAIL paged DSA metadata requires indexer query head geometry")
-    return _ppu_deep_gemm.get_paged_mqa_logits_metadata(
+    schedule = _ppu_deep_gemm.get_paged_mqa_logits_metadata(
         context_lens, block_size, num_sms, metadata_extra, indices=indices
     )
+    if builder is not None and (
+        (weighted_fp4 and getattr(builder, "supports_varlen", False) and has_varlen_ids)
+        or (
+            getattr(builder, "use_flattening", False)
+            and not weighted_fp4
+            and metadata_extra[-1] in (torch.int8, current_platform.fp8_dtype())
+        )
+    ):
+        builder._sail_paged_schedule_key = (
+            block_size,
+            num_sms,
+            metadata_extra,
+            weighted_fp4,
+        )
+    return schedule
 
 
 patch(
@@ -160,7 +169,6 @@ patch(
         "metadata correct in upstream's single fill. The CUDA helper has no "
         "such parameter."
     ),
-    affected_versions=_AFFECTED,
     remove_when=(
         "vllm.utils.deep_gemm dispatches on current_platform internally, or "
         "upstream accepts a DeepGEMM backend registry."
@@ -180,7 +188,6 @@ _upstream_supports_varlen_paged_mqa_logits = (
         "SAIL SM89 accepts device-built varlen query rows and request IDs "
         "through the PPU next_n=1 paged-logits adapter, without an SM100 gate."
     ),
-    affected_versions=_AFFECTED,
     remove_when="The indexer delegates varlen query-row support to the platform.",
 )
 def _supports_varlen_paged_mqa_logits() -> bool:
@@ -213,7 +220,6 @@ patch(
     _MODULE,
     "_supports_flattened_device_query_lens",
     reason="Use device query lengths for adaptive V4.1 verification with SAIL fixed-length paged logits.",
-    affected_versions=_AFFECTED,
     remove_when="The indexer delegates flattened device-query-length support to the platform.",
 )(_supports_flattened_device_query_lens)
 
@@ -229,7 +235,6 @@ _upstream_uses_fp4 = _indexer_module.dsa_indexer_uses_fp4
         "SM100. On sm_89, only V4/V4.1 have MXFP4 producers and default "
         "indexer_kv_dtype to mxfp4."
     ),
-    affected_versions=_AFFECTED,
     remove_when="The indexer exposes a platform capability hook.",
 )
 def dsa_indexer_uses_fp4(vllm_config):
@@ -237,11 +242,21 @@ def dsa_indexer_uses_fp4(vllm_config):
 
     if not current_platform.is_ppu():
         return _upstream_uses_fp4(vllm_config)
-    # PPU MODIFICATION: begin -- only V4/V4.1 have MXFP4 query/cache producers.
+    # PPU MODIFICATION: begin -- only V4/V4.1 and Kimi K3.1 have MXFP4
+    # query/cache producers.
     model_config = vllm_config.model_config
     hf_config = model_config.hf_text_config
     supports_fp4 = hf_config.model_type in (
-        "deepseek_v4", "deepseek_v41", "deepseek_v41_text"
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_text",
+        # Kimi K3.1 shares the DSA indexer and quantises its cache through
+        # ``dsa_cache`` when this helper resolves True. ``hf_text_config``
+        # surfaces either the top-level or the text sub-config type depending
+        # on how the checkpoint was serialized, so accept both spellings.
+        "kimi_k3",
+        "kimi_k31",
+        "kimi_linear",
     )
     # sm_89 (Zhenwu M890) defaults these models to the MXFP4 indexer
     # cache. It halves the per-token K cache (132B -> 68B) and keeps the whole
@@ -258,7 +273,9 @@ def dsa_indexer_uses_fp4(vllm_config):
     if kv_dtype == "mxfp4" and not current_platform.is_device_capability(89):
         raise ValueError("PPU indexer_kv_dtype='mxfp4' requires capability sm_89")
     if kv_dtype == "mxfp4" and not supports_fp4:
-        raise ValueError("PPU indexer_kv_dtype='mxfp4' requires DeepSeek V4 or V4.1")
+        raise ValueError(
+            "PPU indexer_kv_dtype='mxfp4' requires DeepSeek V4/V4.1 or Kimi K3.1"
+        )
     return kv_dtype == "mxfp4"
 
 
@@ -270,6 +287,15 @@ for _consumer_name in (
     "vllm.models.deepseek_v4.attention",
     "vllm.models.deepseek_v41.attention",
     "vllm.model_executor.layers.sparse_mqa_indexer",
+    # Kimi K3.1's ``dsa_cache`` is already imported when this module loads: the
+    # ``kda`` patch (installed earlier in ``attention/__init__``) imports
+    # ``vllm.models.kimi_k3``, whose package ``__init__`` imports
+    # ``nvidia.model``, which imports ``common.dsa_cache`` at module scope. Its
+    # name is a ``from ... import`` alias, so it keeps pointing at upstream's
+    # helper, which silently resolves ``'auto'`` to fp8 -- the model would keep
+    # its FP8 indexer cache and FP8 MQA-logits kernels while this module's
+    # builder reports the MXFP4 capability.
+    "vllm.models.kimi_k3.common.dsa_cache",
 ):
     _consumer = sys.modules.get(_consumer_name)
     if (
@@ -280,12 +306,18 @@ for _consumer_name in (
             _consumer_name,
             "dsa_indexer_uses_fp4",
             reason="Preloaded indexer consumers must use SAIL's MXFP4 capability.",
-            affected_versions=_AFFECTED,
             remove_when="Consumers resolve the helper through its provider module.",
         )(dsa_indexer_uses_fp4)
 
 
 _upstream_builder_init = DeepseekV32IndexerMetadataBuilder.__init__
+
+
+def _select_paged_decode_layout(builder):
+    """Use the upstream non-varlen flattening path for legacy SAIL logits."""
+    if builder.supports_varlen and not builder.indexer_uses_fp4:
+        builder.supports_varlen = False
+        builder.use_flattening = True
 
 
 def _builder_init_wrapper(self, *args, **kwargs) -> None:
@@ -297,21 +329,37 @@ def _builder_init_wrapper(self, *args, **kwargs) -> None:
 
     if not current_platform.is_ppu():
         return
+    _select_paged_decode_layout(self)
     hf_config = self.vllm_config.model_config.hf_text_config
-    self.indexer_n_head = getattr(self.kv_cache_spec, "indexer_n_head", 0) or getattr(
-        hf_config, "index_n_heads", 0
+    # Kimi K3.1 nests the indexer geometry under ``dsa_config`` (and names
+    # the head count ``index_num_heads``); DeepSeek V4/V4.1 (and the
+    # KV-cache spec) put ``index_n_heads`` on the text config itself.
+    dsa_config = getattr(hf_config, "dsa_config", None)
+    if dsa_config is None or isinstance(dsa_config, dict):
+        dsa_get = (dsa_config or {}).get
+    else:
+        dsa_get = lambda name: getattr(dsa_config, name, 0)  # noqa: E731
+    self.indexer_n_head = (
+        getattr(self.kv_cache_spec, "indexer_n_head", 0)
+        or getattr(hf_config, "index_n_heads", 0)
+        or getattr(hf_config, "index_num_heads", 0)
+        or dsa_get("index_num_heads")
     )
-    self.indexer_q_head_dim = getattr(
-        self.kv_cache_spec, "indexer_q_head_dim", 0
-    ) or getattr(hf_config, "index_head_dim", 0)
+    self.indexer_q_head_dim = (
+        getattr(self.kv_cache_spec, "indexer_q_head_dim", 0)
+        or getattr(hf_config, "index_head_dim", 0)
+        or dsa_get("index_head_dim")
+    )
     if (getattr(hf_config, "index_kpool", 1) or 1) > 1:
         # GLM-5-Next zero-pads its queries and weights to at least 32 heads.
         self.indexer_n_head = max(32, self.indexer_n_head)
     from vllm_sail.utils.deep_gemm import get_num_sms
 
     self.num_sms = get_num_sms()
-    # All reference policies size schedules by their selected blocks per CU.
-    # Upstream narrows this capacity to the actual returned metadata shape.
+    # DeepGEMM-for-sail #214 (0f9756f) returns fixed-size grouped FP4 decode
+    # metadata: [num_sms * tb_per_cu + 1, 2], independent of the query-row
+    # count -- the same contract as legacy INT8/FP8. Size the capture-stable
+    # buffer to that shape so upstream's row-sliced copy never needs a resize.
     self.scheduler_metadata_buffer = torch.empty(
         (self.num_sms * _indexer_module.PPU_DEEP_GEMM_TB_PER_CU + 1, 2),
         dtype=torch.int32,
@@ -330,7 +378,6 @@ patch(
         "buffer for fp4 paged logits. Delegates to the upstream __init__ so "
         "upstream buffer/refactor drift cannot break this plugin."
     ),
-    affected_versions=_AFFECTED,
     remove_when="upstream grows PPU branches in the DSA indexer metadata builder.",
 )(_builder_init_wrapper)
 
@@ -344,7 +391,9 @@ def _decode_request_ids(context_lens, request_lens, flattened):
     rows = context_lens.numel()
     row = torch.arange(rows, device=context_lens.device, dtype=torch.int32)
     if flattened:
-        ids = torch.searchsorted(request_lens.cumsum(0), row, right=True).to(torch.int32)
+        ids = torch.searchsorted(request_lens.cumsum(0), row, right=True).to(
+            torch.int32
+        )
         valid = ids < request_lens.numel()
     else:
         next_n = context_lens.shape[1] if context_lens.ndim == 2 else 1
@@ -364,7 +413,6 @@ def _decode_request_ids(context_lens, request_lens, flattened):
         "with ones without publishing indices, so preserve ownership from the "
         "separate per-request counts before the metadata call."
     ),
-    affected_versions=_AFFECTED,
     remove_when="The non-varlen indexer decode preparation publishes request IDs to metadata generation.",
 )
 def _prepare_decode_wrapper(
@@ -418,14 +466,22 @@ def _build_wrapper(
     Upstream owns the whole step build, including the fp4 paged-MQA-logits
     scheduler metadata: PPU declares ``PlatformEnum.CUDA``, so its decode
     block runs here and the rebound ``get_paged_mqa_logits_metadata`` adds the
-    fork's ``metadata_extra`` itself.
+    fork's ``metadata_extra`` itself. Always-flattened and varlen decode
+    publish stable row buffers; draft refresh updates them and the schedule
+    in place.
     """
     self._sail_decode_request_ids = None
+    self._sail_paged_schedule_key = None
     _current_builder.append(self)
     try:
-        return _upstream_build(
+        metadata = _upstream_build(
             self, common_prefix_len, common_attn_metadata, fast_build
         )
+        if self._sail_paged_schedule_key is not None and metadata.decode is not None:
+            # The decode record is slotted upstream. Keep SAIL provenance on
+            # the step that owns it, not on a shared tensor or the decode row.
+            metadata._sail_paged_schedule_key = self._sail_paged_schedule_key
+        return metadata
     finally:
         _current_builder.pop()
         self._sail_decode_request_ids = None
@@ -441,7 +497,6 @@ patch(
         "(including TP prefill row sharding), so "
         "upstream drift cannot break this plugin."
     ),
-    affected_versions=_AFFECTED,
     remove_when=(
         "upstream exposes the builder to the paged metadata helper without "
         "module-level context."
@@ -473,7 +528,6 @@ patch(
         "metadata_extra; otherwise the fp4 scheduler metadata would be "
         "refreshed in the fp8 layout and upstream's shape assertion would fail."
     ),
-    affected_versions=_AFFECTED,
     remove_when=(
         "upstream exposes the builder to the paged metadata helper without "
         "module-level context."

@@ -19,6 +19,7 @@ import importlib.util
 import logging
 import sys
 import types
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,11 +40,6 @@ PROFILING_TARGETS = (
     "vllm.v1.engine.core.EngineCore.__init__",
     "vllm.v1.engine.core.EngineCore.step",
     "vllm.v1.engine.core.EngineCore.step_with_batch_queue",
-    "vllm.v1.worker.gpu_model_runner.GPUModelRunner.__init__",
-    "vllm.v1.worker.gpu_model_runner.GPUModelRunner._prepare_inputs",
-    "vllm.v1.worker.gpu_model_runner.GPUModelRunner._sample",
-    "vllm.v1.worker.gpu_model_runner.GPUModelRunner._model_forward",
-    "vllm.v1.worker.gpu_model_runner.GPUModelRunner.execute_model",
     "vllm.v1.worker.gpu.model_runner.GPUModelRunner.prepare_inputs",
     "vllm.v1.worker.gpu.model_runner.GPUModelRunner.sample",
     "vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model",
@@ -137,6 +133,9 @@ def fake_vllm(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         def execute_model(
             self, scheduler_output, intermediate_tensors=None, dummy_run=False, **kw
         ):
+            callback = getattr(self, "execute_callback", None)
+            if callback is not None:
+                return callback()
             return ("execute_model", scheduler_output, dummy_run)
 
     class EngineCore:
@@ -182,23 +181,23 @@ def fake_vllm(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         EngineCore=EngineCore,
         Scheduler=Scheduler,
         originals={
-            "GPUModelRunner.__init__": GPUModelRunner.__init__,
-            "GPUModelRunner._prepare_inputs": GPUModelRunner._prepare_inputs,
-            "GPUModelRunner._sample": GPUModelRunner._sample,
-            "GPUModelRunner._model_forward": GPUModelRunner._model_forward,
-            "GPUModelRunner.execute_model": GPUModelRunner.execute_model,
-            "gpu.model_runner.GPUModelRunner.prepare_inputs": (
+            "vllm.v1.worker.gpu_model_runner.GPUModelRunner.__init__": GPUModelRunner.__init__,
+            "vllm.v1.worker.gpu_model_runner.GPUModelRunner._prepare_inputs": GPUModelRunner._prepare_inputs,
+            "vllm.v1.worker.gpu_model_runner.GPUModelRunner._sample": GPUModelRunner._sample,
+            "vllm.v1.worker.gpu_model_runner.GPUModelRunner._model_forward": GPUModelRunner._model_forward,
+            "vllm.v1.worker.gpu_model_runner.GPUModelRunner.execute_model": GPUModelRunner.execute_model,
+            "vllm.v1.worker.gpu.model_runner.GPUModelRunner.prepare_inputs": (
                 GPUModelRunnerV2.prepare_inputs
             ),
-            "gpu.model_runner.GPUModelRunner.sample": GPUModelRunnerV2.sample,
-            "gpu.model_runner.GPUModelRunner.execute_model": (
+            "vllm.v1.worker.gpu.model_runner.GPUModelRunner.sample": GPUModelRunnerV2.sample,
+            "vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model": (
                 GPUModelRunnerV2.execute_model
             ),
-            "EngineCore.__init__": EngineCore.__init__,
-            "EngineCore.step": EngineCore.step,
-            "EngineCore.step_with_batch_queue": EngineCore.step_with_batch_queue,
-            "Scheduler.schedule": Scheduler.schedule,
-            "Scheduler._update_after_schedule": Scheduler._update_after_schedule,
+            "vllm.v1.engine.core.EngineCore.__init__": EngineCore.__init__,
+            "vllm.v1.engine.core.EngineCore.step": EngineCore.step,
+            "vllm.v1.engine.core.EngineCore.step_with_batch_queue": EngineCore.step_with_batch_queue,
+            "vllm.v1.core.sched.scheduler.Scheduler.schedule": Scheduler.schedule,
+            "vllm.v1.core.sched.scheduler.Scheduler._update_after_schedule": Scheduler._update_after_schedule,
         },
     )
 
@@ -260,23 +259,54 @@ def profiling_pkg(fake_vllm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch):
     return module
 
 
-@pytest.fixture
-def installed(
+@contextmanager
+def _install_profiling(
     profiling_pkg,
     nvtx_stub: dict[str, list],
     monkeypatch: pytest.MonkeyPatch,
     fake_vllm: SimpleNamespace,
+    *,
+    dp_scope_first: bool,
 ):
     """Run install() with the gate on and return the faked targets."""
     monkeypatch.setenv("VLLM_PPU_NVTX_PROFILE", "1")
-    registry_before = len(PATCH_REGISTRY)
-    profiling_pkg.install()
-    return SimpleNamespace(
-        pkg=profiling_pkg,
-        fakes=fake_vllm,
-        nvtx_calls=nvtx_stub,
-        registry_before=registry_before,
-    )
+    saved_registry = PATCH_REGISTRY[:]
+    PATCH_REGISTRY.clear()
+    try:
+        if dp_scope_first:
+            from vllm_sail.patch.bugfix import dp_idle_mtp_dummy_batch
+
+            dp_idle_mtp_dummy_batch._install_execute_model_scope()
+            fake_vllm.originals[
+                "vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model"
+            ] = fake_vllm.GPUModelRunnerV2.execute_model
+        registry_before = len(PATCH_REGISTRY)
+        profiling_pkg.install()
+        yield SimpleNamespace(
+            pkg=profiling_pkg,
+            fakes=fake_vllm,
+            nvtx_calls=nvtx_stub,
+            registry_before=registry_before,
+        )
+    finally:
+        PATCH_REGISTRY[:] = saved_registry
+
+
+@pytest.fixture(params=[False, True], ids=["plain", "dp-scope-first"])
+def installed(profiling_pkg, nvtx_stub, monkeypatch, fake_vllm, request):
+    with _install_profiling(
+        profiling_pkg, nvtx_stub, monkeypatch, fake_vllm, dp_scope_first=request.param
+    ) as targets:
+        yield targets
+
+
+@pytest.fixture
+def installed_with_dp_scope(profiling_pkg, nvtx_stub, monkeypatch, fake_vllm):
+    # Use a separate fixture instead of overriding the parametrized fixture.
+    with _install_profiling(
+        profiling_pkg, nvtx_stub, monkeypatch, fake_vllm, dp_scope_first=True
+    ) as targets:
+        yield targets
 
 
 def _records_for(targets) -> dict[str, Any]:
@@ -311,29 +341,23 @@ def test_gate_on_installs_every_patch(installed) -> None:
 
     fakes = installed.fakes
     replacements = {
-        "GPUModelRunner.__init__": fakes.GPUModelRunner.__init__,
-        "GPUModelRunner._prepare_inputs": fakes.GPUModelRunner._prepare_inputs,
-        "GPUModelRunner._sample": fakes.GPUModelRunner._sample,
-        "GPUModelRunner._model_forward": fakes.GPUModelRunner._model_forward,
-        "GPUModelRunner.execute_model": fakes.GPUModelRunner.execute_model,
-        "gpu.model_runner.GPUModelRunner.prepare_inputs": (
+        "vllm.v1.worker.gpu.model_runner.GPUModelRunner.prepare_inputs": (
             fakes.GPUModelRunnerV2.prepare_inputs
         ),
-        "gpu.model_runner.GPUModelRunner.sample": fakes.GPUModelRunnerV2.sample,
-        "gpu.model_runner.GPUModelRunner.execute_model": (
+        "vllm.v1.worker.gpu.model_runner.GPUModelRunner.sample": fakes.GPUModelRunnerV2.sample,
+        "vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model": (
             fakes.GPUModelRunnerV2.execute_model
         ),
-        "EngineCore.__init__": fakes.EngineCore.__init__,
-        "EngineCore.step": fakes.EngineCore.step,
-        "EngineCore.step_with_batch_queue": fakes.EngineCore.step_with_batch_queue,
-        "Scheduler.schedule": fakes.Scheduler.schedule,
-        "Scheduler._update_after_schedule": fakes.Scheduler._update_after_schedule,
+        "vllm.v1.engine.core.EngineCore.__init__": fakes.EngineCore.__init__,
+        "vllm.v1.engine.core.EngineCore.step": fakes.EngineCore.step,
+        "vllm.v1.engine.core.EngineCore.step_with_batch_queue": fakes.EngineCore.step_with_batch_queue,
+        "vllm.v1.core.sched.scheduler.Scheduler.schedule": fakes.Scheduler.schedule,
+        "vllm.v1.core.sched.scheduler.Scheduler._update_after_schedule": fakes.Scheduler._update_after_schedule,
     }
-    for key, replacement in replacements.items():
-        assert getattr(replacement, PATCH_MARKER, None) is not None, key
-        assert replacement is not fakes.originals[key], key
-        target = records[[t for t in records if t.endswith(key)][0]].target
-        assert original_of(replacement, target) is fakes.originals[key], key
+    for target, replacement in replacements.items():
+        assert target in records
+        assert replacement is not fakes.originals[target], target
+        assert original_of(replacement, target) is fakes.originals[target], target
 
 
 def test_install_is_idempotent(installed) -> None:
@@ -408,7 +432,7 @@ def test_drifted_target_degrades_to_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv("VLLM_PPU_NVTX_PROFILE", "1")
-    monkeypatch.delitem(sys.modules, "vllm.v1.worker.gpu_model_runner")
+    monkeypatch.delitem(sys.modules, "vllm.v1.worker.gpu.model_runner")
     with caplog.at_level(logging.WARNING):
         profiling_pkg.install()
     assert profiling_pkg._installed is False
@@ -420,8 +444,7 @@ def test_drifted_target_degrades_to_warning(
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def recording_nvtx(installed, monkeypatch: pytest.MonkeyPatch):
+def _record_nvtx(monkeypatch: pytest.MonkeyPatch):
     """Swap the helper backends for recorders after install imported them."""
     prof_nvtx = importlib.import_module("vllm_sail.profiling.nvtx")
     pushes: list[str] = []
@@ -435,71 +458,9 @@ def recording_nvtx(installed, monkeypatch: pytest.MonkeyPatch):
     return SimpleNamespace(pushes=pushes, pops=pops, iters=iters)
 
 
-def test_execute_model_wraps_iteration_range(installed, recording_nvtx) -> None:
-    runner = installed.fakes.GPUModelRunner()
-    assert runner.iteration == 0
-
-    output = _sched_output()
-    result = runner.execute_model(output)
-
-    assert result == ("execute_model", output, None)
-    assert recording_nvtx.pushes == ["[prof_range]: iter 0"]
-    assert len(recording_nvtx.pops) == 1
-    assert recording_nvtx.iters == [0]
-    assert runner.iteration == 1
-    assert "total_tokens=5,req_id:num_tokens={'r1': 5}" in installed.nvtx_calls["marks"]
-
-    runner.execute_model(output)
-    assert recording_nvtx.pushes[1] == "[prof_range]: iter 1"
-
-
-def test_sample_wraps_sampler_range(installed, recording_nvtx) -> None:
-    runner = installed.fakes.GPUModelRunner()
-    logits = SimpleNamespace(shape=(4, 8))
-
-    result = runner._sample(logits, None)
-
-    assert result == ("sample", logits, None)
-    assert recording_nvtx.pushes == ["[FW_NATIVE] op:sampler,logits:(4, 8)"]
-    assert len(recording_nvtx.pops) == 1
-
-    runner._sample(None, "spec")
-    assert recording_nvtx.pushes[1] == "[FW_NATIVE] op:sampler,logits:None"
-
-
-def test_model_forward_range_uses_stashed_scheduler_output(
-    installed, recording_nvtx
-) -> None:
-    runner = installed.fakes.GPUModelRunner()
-
-    assert runner._model_forward(input_ids=1) == ("forward", (), {"input_ids": 1})
-    assert recording_nvtx.pushes == []
-
-    runner._ppu_nvtx_prof_scheduler_output = _sched_output(
-        num_scheduled_tokens={"r1": 3, "r2": 1},
-        scheduled_spec_decode_tokens={"r1": [10]},
-    )
-    runner._model_forward(input_ids=2)
-    assert recording_nvtx.pushes == ["total bs=2, P bs=1"]
-    assert len(recording_nvtx.pops) == 1
-
-    # execute_model clears the stash, so later forwards are uninstrumented.
-    runner.execute_model(_sched_output())
-    assert recording_nvtx.pushes[-1] == "[prof_range]: iter 0"
-    count = len(recording_nvtx.pushes)
-    runner._model_forward(input_ids=3)
-    assert len(recording_nvtx.pushes) == count
-
-
-def test_prepare_inputs_is_annotated(installed) -> None:
-    runner = installed.fakes.GPUModelRunner()
-    assert runner._prepare_inputs("so", "nst") == ("prepare_inputs", "so", "nst")
-    assert "prepare_inputs" in installed.nvtx_calls["annotated"]
-
-
-# ---------------------------------------------------------------------------
-# Model Runner V2 (the 0.31 default) carries the same ranges
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def recording_nvtx(installed, monkeypatch: pytest.MonkeyPatch):
+    return _record_nvtx(monkeypatch)
 
 
 def test_v2_execute_model_wraps_iteration_range(installed, recording_nvtx) -> None:
@@ -539,6 +500,38 @@ def test_v2_execute_model_forwards_dummy_runs_unprofiled(
     assert recording_nvtx.iters == []
     # Memory profiling and CUDA-graph capture must not consume iteration numbers.
     assert not hasattr(runner, "iteration")
+
+
+@pytest.mark.parametrize("dummy_run", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_v2_profiling_preserves_dp_scope(
+    installed_with_dp_scope, monkeypatch, dummy_run, raises
+) -> None:
+    from vllm_sail.patch.bugfix import dp_idle_mtp_dummy_batch as dp
+
+    recording_nvtx = _record_nvtx(monkeypatch)
+    runner = installed_with_dp_scope.fakes.GPUModelRunnerV2()
+
+    def execute():
+        assert dp._get_uniform_token_count() is None
+        dp._set_uniform_token_count(3)
+        if raises:
+            raise ValueError("model failed")
+        return "done"
+
+    runner.execute_callback = execute
+    dp._set_uniform_token_count(32)
+    try:
+        if raises:
+            with pytest.raises(ValueError, match="model failed"):
+                runner.execute_model(_sched_output(), dummy_run=dummy_run)
+        else:
+            assert runner.execute_model(_sched_output(), dummy_run=dummy_run) == "done"
+        assert dp._get_uniform_token_count() is None
+        expected_ranges = 0 if dummy_run else 2
+        assert len(recording_nvtx.pushes) == len(recording_nvtx.pops) == expected_ranges
+    finally:
+        dp._set_uniform_token_count(None)
 
 
 def test_v2_sample_wraps_sampler_range(installed, recording_nvtx) -> None:
@@ -752,4 +745,363 @@ def test_sche_mark_format_with_nvtx(
         "new_reqs: ['a', 'b']",
         "total_tokens=5,req_id:num_tokens={'r1': 5}",
         "finish_req: {'z'}",
+    ]
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("outcome", ["output", "sample", "failure"])
+def test_real_engine_steps_keep_aborts_after_wait_and_close_ranges(
+    upstream_source_root,
+    profiling_pkg,
+    fake_vllm,
+    nvtx_stub,
+    monkeypatch,
+    queued,
+    outcome,
+):
+    """Execute full real step with boundary doubles only for executor, scheduler, and diagnostics."""
+    from collections import deque
+    from concurrent.futures import Future
+    from contextlib import contextmanager
+    from typing import cast
+
+    from tests.support.source import function
+
+    path = upstream_source_root / "vllm/v1/engine/core.py"
+    name = "step_with_batch_queue" if queued else "step"
+    provider = function(path, "EngineCore." + name, {"Future": Future, "cast": cast})
+    monkeypatch.setattr(fake_vllm.EngineCore, name, provider)
+    monkeypatch.setenv("VLLM_SAIL_NVTX_PROFILE", "1")
+    profiling_pkg.install()
+    tracing = importlib.import_module("vllm_sail.profiling.nvtx")
+    pushes, pops, calls = [], [], []
+    monkeypatch.setattr(tracing, "_torch_range_push", pushes.append)
+    monkeypatch.setattr(tracing, "_torch_range_pop", lambda: pops.append(1))
+    core = fake_vllm.EngineCore()
+    core.num_executed_steps = 0
+    core.deferred_step = None
+    output, model_output, details, grammar = object(), object(), object(), object()
+    scheduled = _sched_output()
+    deferred = queued and outcome == "sample"
+    next_scheduled = _sched_output(
+        pending_structured_output_tokens=True, has_structured_output_spec_decode=True
+    )
+    drafts = object()
+    sampled_future = Future()
+    sampled_future.set_result(model_output)
+    error = RuntimeError("owned executor failed")
+    future, exec_future = Future(), Future()
+    if outcome == "failure":
+        (exec_future if queued else future).set_exception(error)
+        if queued:
+            future.set_result(None)
+    else:
+        future.set_result(None if outcome == "sample" and not queued else model_output)
+        exec_future.set_result(None)
+
+    @contextmanager
+    def capture(actual):
+        assert actual is scheduled
+        yield details
+
+    @contextmanager
+    def diagnostic(actual):
+        assert actual is scheduled or (deferred and actual is next_scheduled)
+        calls.append("diagnostic-enter")
+        try:
+            yield
+        finally:
+            calls.append("diagnostic-exit")
+
+    def execute(actual, *, non_block):
+        assert actual is (next_scheduled if deferred else scheduled)
+        assert non_block is True
+        calls.append("execute")
+        return exec_future if deferred else future
+
+    def sample(actual, *, non_block=False):
+        assert actual is grammar and non_block is deferred
+        calls.append("sample")
+        return sampled_future if deferred else model_output
+
+    def grammar_bitmask(actual):
+        assert actual is (next_scheduled if deferred else scheduled)
+        if deferred:
+            calls.append(("grammar", actual))
+        return grammar
+
+    def update_drafts(value, actual):
+        assert value is drafts and actual is next_scheduled
+        calls.append(("drafts", value, actual))
+
+    def update(actual, value):
+        assert actual is scheduled and value is model_output
+        assert calls[-1] == "aborts"
+        calls.append("update")
+        return output
+
+    core.scheduler = SimpleNamespace(
+        has_requests=lambda: not queued or deferred,
+        schedule=lambda throttle: (next_scheduled if deferred else scheduled)
+        if throttle is True
+        else pytest.fail("throttle lost"),
+        get_grammar_bitmask=grammar_bitmask,
+        update_from_output=update,
+        update_draft_token_ids_in_output=update_drafts,
+    )
+
+    def take_drafts():
+        calls.append("take-drafts")
+        return drafts
+
+    core.model_executor = SimpleNamespace(
+        execute_model=execute,
+        sample_tokens=sample,
+        take_draft_token_ids=take_drafts,
+    )
+    core.is_mm_encoder_only = core.is_pooling_model = False
+    core.check_for_draft_tokens = deferred
+    core._should_throttle_prefills = lambda: True
+    core._untimed_iteration_details = (
+        lambda actual: details
+        if actual is scheduled
+        else pytest.fail("unexpected finished schedule")
+    )
+    core.log_error_detail = diagnostic
+    core._wait_for_output = types.MethodType(
+        function(path, "EngineCore._wait_for_output", {}), core
+    )
+    core._process_aborts_queue = lambda: calls.append("aborts")
+    core._attach_iteration_details = lambda actual, value: calls.append((actual, value))
+    core._attach_weight_version = lambda actual: calls.append(("weight", actual))
+    core.batch_queue = deque([(future, scheduled, exec_future)])
+    core.batch_queue_size = 2
+    if outcome == "failure":
+        with pytest.raises(RuntimeError) as raised:
+            getattr(core, name)()
+        assert raised.value is error
+        assert calls[-1] == "diagnostic-exit" and "aborts" not in calls
+    else:
+        result, executed = getattr(core, name)()
+        assert result is output and executed is (not queued or deferred)
+        abort_index = calls.index("aborts")
+        assert calls[abort_index : abort_index + 4] == [
+            "aborts",
+            "update",
+            (output, details),
+            ("weight", output),
+        ]
+        assert ("sample" in calls) is (outcome == "sample")
+        if deferred:
+            assert calls[abort_index + 4 :] == [
+                "take-drafts",
+                ("drafts", drafts, next_scheduled),
+                ("grammar", next_scheduled),
+                "sample",
+            ]
+            assert list(core.batch_queue) == [
+                (sampled_future, next_scheduled, exec_future)
+            ]
+        elif queued:
+            assert not core.batch_queue
+    assert pushes == ["[prof_range]: iter 0"] and pops == [1]
+    assert core.iteration == 1
+    assert (
+        original_of(
+            getattr(fake_vllm.EngineCore, name),
+            "vllm.v1.engine.core.EngineCore." + name,
+        )
+        is provider
+    )
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("fail", [False, True])
+def test_real_no_forward_runner_keeps_state_updates_and_exception_identity(
+    upstream_source_root,
+    profiling_pkg,
+    fake_vllm,
+    nvtx_stub,
+    monkeypatch,
+    fail,
+):
+    from contextlib import nullcontext
+
+    from tests.support.source import function
+
+    calls, pushes, pops = [], [], []
+    result, error = object(), RuntimeError("state update failed")
+    source = "gpu/model_runner.py"
+    provider = function(
+        upstream_source_root / "vllm/v1/worker" / source,
+        "GPUModelRunner.execute_model",
+        {
+            "has_kv_transfer_group": lambda: False,
+            "has_ec_transfer": lambda: False,
+            "record_function_or_nullcontext": lambda label: nullcontext(),
+            "EMPTY_MODEL_RUNNER_OUTPUT": result,
+        },
+    )
+    cls = fake_vllm.GPUModelRunnerV2
+    monkeypatch.setattr(cls, "execute_model", provider)
+    monkeypatch.setenv("VLLM_SAIL_NVTX_PROFILE", "1")
+    profiling_pkg.install()
+    tracing = importlib.import_module("vllm_sail.profiling.nvtx")
+    monkeypatch.setattr(tracing, "_torch_range_push", pushes.append)
+    monkeypatch.setattr(tracing, "_torch_range_pop", lambda: pops.append(1))
+    owner = cls()
+    scheduled = _sched_output(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    def update(actual):
+        assert actual is scheduled
+        calls.append("update")
+        if fail:
+            raise error
+
+    owner.draft_tokens_handler = SimpleNamespace(
+        begin_step=lambda actual: calls.append(("begin", actual))
+    )
+    owner.update_pp_decode_requests = lambda: calls.append("pp")
+    owner.finish_requests = update
+    owner.free_states = lambda actual: calls.append(("free", actual))
+    owner.add_requests = lambda actual: calls.append(("add", actual))
+    owner.update_requests = lambda actual: calls.append(("requests", actual))
+    owner.encoder_cache = owner.aux_output_connector = None
+    owner.block_tables = SimpleNamespace(
+        apply_staged_writes=lambda: calls.append("writes")
+    )
+    owner.kv_connector = SimpleNamespace(
+        no_forward=lambda actual: result
+        if actual is scheduled
+        else pytest.fail("schedule lost")
+    )
+    owner._merge_ec_connector_no_forward = (
+        lambda actual, value: value
+        if actual is scheduled
+        else pytest.fail("schedule lost")
+    )
+    if fail:
+        with pytest.raises(RuntimeError) as raised:
+            owner.execute_model(scheduled)
+        assert raised.value is error
+    else:
+        assert owner.execute_model(scheduled) is result
+    expected = [("begin", scheduled), "pp", "update"]
+    if not fail:
+        expected += [
+            ("free", scheduled),
+            ("add", scheduled),
+            ("requests", scheduled),
+            "writes",
+        ]
+    assert calls == expected
+    expected_pushes = ["[prof_range]: iter 0"]
+    expected_pushes.append("total bs=0, P bs=0")
+    assert pushes == expected_pushes
+    assert len(pops) == 2 and owner.iteration == 1
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("deferred", [False, True])
+def test_real_scheduler_update_preserves_output_sets_and_inflight_fence(
+    upstream_source_root,
+    profiling_pkg,
+    fake_vllm,
+    nvtx_stub,
+    monkeypatch,
+    deferred,
+):
+    from tests.support.source import function
+
+    provider = function(
+        upstream_source_root / "vllm/v1/core/sched/scheduler.py",
+        "Scheduler._update_after_schedule",
+        {},
+    )
+    monkeypatch.setattr(fake_vllm.Scheduler, "_update_after_schedule", provider)
+    monkeypatch.setenv("VLLM_SAIL_NVTX_PROFILE", "1")
+    profiling_pkg.install()
+    owner = fake_vllm.Scheduler()
+
+    class RequestBoundary:
+        def __init__(self):
+            self.num_computed_tokens = 3
+            self.has_encoder_inputs = False
+            self.num_in_flight_tokens = 1
+            self.num_tokens = 5
+            self.num_output_placeholders = 0
+            self.use_structured_output = True
+            self.last_sched_seq = 7
+
+    request = RequestBoundary()
+    owner.requests = {"r1": request}
+    owner.defer_block_free, owner.sched_step_seq = deferred, 11
+    owner._inflight_prefills = {request}
+    owner.finished_req_ids, owner.reset_preempted_req_ids = {"r9"}, {"r8"}
+    output = _sched_output(
+        num_scheduled_tokens={"r1": 2},
+        finished_req_ids=owner.finished_req_ids,
+        preempted_req_ids=owner.reset_preempted_req_ids,
+        has_structured_output_requests=False,
+    )
+    assert owner._update_after_schedule(output) is None
+    assert (request.num_computed_tokens, request.num_in_flight_tokens) == (5, 3)
+    assert request.last_sched_seq == (11 if deferred else 7)
+    assert not request.is_prefill_chunk and not owner._inflight_prefills
+    assert output.has_structured_output_requests is True
+    assert output.finished_req_ids == {"r9"} and output.preempted_req_ids == {"r8"}
+    assert not owner.finished_req_ids and not owner.reset_preempted_req_ids
+    assert output.finished_req_ids is not owner.finished_req_ids
+    assert output.preempted_req_ids is not owner.reset_preempted_req_ids
+    assert "finish_req: {'r9'}" in nvtx_stub["marks"]
+
+
+def test_layerwise_hooks_balance_ranges_and_deduplicate_shared_draft_layers(modules):
+    from tests.support.source import function
+
+    events = []
+    skip = type("Dropout", (), {})
+    modules(
+        "torch",
+        nn=SimpleNamespace(
+            **{
+                n: skip
+                for n in ("Identity", "Dropout", "Dropout1d", "Dropout2d", "Dropout3d")
+            }
+        ),
+        cuda=SimpleNamespace(
+            nvtx=SimpleNamespace(range_pop=lambda: events.append("pop"))
+        ),
+    )
+    modules(
+        "vllm.utils.nvtx_pytorch_hooks",
+        construct_marker_dict_and_push=lambda name, layer, args, **kw: events.append(
+            (name, args, kw)
+        ),
+    )
+
+    class Layer:
+        def register_forward_pre_hook(self, hook, *, with_kwargs):
+            assert with_kwargs and not hasattr(self, "pre")
+            self.pre = hook
+
+        def register_forward_hook(self, hook, *, always_call):
+            assert always_call and not hasattr(self, "post")
+            self.post = hook
+
+    shared = Layer()
+    network = SimpleNamespace(
+        named_modules=lambda prefix: [(prefix + ".shared", shared)]
+    )
+    hooks = function("vllm_sail/profiling/layerwise.py", "_make_hooks", {})()
+    hooks.register_hooks(network, "target")
+    hooks.register_hooks(network, "draft")
+    shared.pre(shared, (2,), {"key": 3})
+    shared.post(shared, (2,), None)
+    assert events == [
+        ("target.shared", (2,), {"kwargs": {"key": 3}}),
+        "pop",
+        ("target.shared", None, {"out_tensor": None}),
+        "pop",
     ]

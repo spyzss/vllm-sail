@@ -19,7 +19,6 @@ from pathlib import Path
 import pytest
 
 import vllm_sail.patch as patch_pkg
-from tests.support.upstream import SUPPORTED_RANGE
 from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY
 
 
@@ -82,6 +81,10 @@ _ATTENTION_TARGETS = (
         "FlashMLASparseMetadataBuilder.__init__",
     ),
     (
+        "vllm.v1.attention.backends.mla.flashmla_sparse",
+        "FlashMLASparseImpl._fp8_flash_mla_kernel",
+    ),
+    (
         "vllm.v1.attention.backends.mla.prefill.flash_attn",
         "FlashAttnPrefillBackend.__init__",
     ),
@@ -127,7 +130,18 @@ _ATTENTION_TARGETS = (
         "_hc_prenorm_gemm_outputs",
     ),
     ("vllm.v1.kv_cache_interface", "MLAAttentionSpec.__init__"),
-    ("vllm.v1.kv_cache_interface", "MLAAttentionSpec.merge"),
+    (
+        "vllm.v1.worker.gpu.attn_utils",
+        "build_slot_mappings_by_layer",
+    ),
+    (
+        "vllm.v1.worker.utils",
+        "AttentionGroup._with_kernel_block_table",
+    ),
+    (
+        "vllm.v1.worker.utils",
+        "AttentionGroup.map_kv_cache_to_kernel_blocks",
+    ),
 )
 
 #: The fork's five forward_ppu overrides (mhc x4 + sparse attn indexer).
@@ -146,7 +160,6 @@ def test_patch_metadata_is_complete(installed) -> None:
     assert installed, "no patches installed despite vLLM being importable"
     for record in installed:
         assert record.reason.strip(), record.target
-        assert record.affected_versions.strip(), record.target
         assert record.remove_when.strip(), record.target
 
 
@@ -412,27 +425,34 @@ def test_mla_attention_spec_indexer_geometry_defaults_none(installed) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_mla_attention_spec_merge_forwards_indexer_geometry(installed) -> None:
-    """merge() must carry the geometry from specs[0] onto the merged spec.
+@pytest.mark.parametrize("head_major", [False, True])
+def test_mla_attention_spec_merge_forwards_indexer_geometry(
+    installed, head_major
+) -> None:
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    DeepseekV32IndexerMetadataBuilder reads indexer_n_head off the merged
-    group spec; a None there makes its `indexer_n_head > 0` test raise.
-    """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
-
-    spec = _make_mla_spec(indexer_n_head=64, indexer_q_head_dim=128)
-    merged = MLAAttentionSpec.merge([spec, spec])
-    assert merged.indexer_n_head == 64
-    assert merged.indexer_q_head_dim == 128
+    spec = _make_mla_spec(
+        indexer_n_head=64, indexer_q_head_dim=128, kv_head_major_slots=head_major
+    )
+    group = KVCacheGroup(
+        kv_cache_specs={"a": spec, "b": spec},
+        manager_config=None,
+        block_size=spec.block_size,
+    )
+    assert group.distinct_specs == (spec,)
+    assert group.kv_cache_specs["b"].indexer_q_head_dim == 128
 
 
 @pytest.mark.requires_runtime
-def test_mla_spec_dataclass_operations_preserve_indexer_geometry(installed):
+@pytest.mark.parametrize("head_major", [False, True])
+def test_mla_spec_dataclass_operations_preserve_indexer_geometry(installed, head_major):
     from dataclasses import fields, replace
 
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    spec = _make_mla_spec(indexer_n_head=64, indexer_q_head_dim=128)
+    spec = _make_mla_spec(
+        indexer_n_head=64, indexer_q_head_dim=128, kv_head_major_slots=head_major
+    )
     same = replace(spec)
     resized = replace(spec, block_size=256)
     other_geometry = replace(spec, indexer_n_head=32)
@@ -443,9 +463,19 @@ def test_mla_spec_dataclass_operations_preserve_indexer_geometry(installed):
     assert len({same, spec, other_geometry}) == 2
     assert resized.block_size == 256
     assert (resized.indexer_n_head, resized.indexer_q_head_dim) == (64, 128)
-    merged = MLAAttentionSpec.merge([resized, resized])
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    group = KVCacheGroup(
+        kv_cache_specs={"a": resized, "b": resized},
+        manager_config=None,
+        block_size=resized.block_size,
+    )
+    (merged,) = group.distinct_specs
     assert type(merged) is MLAAttentionSpec
     assert (merged.indexer_n_head, merged.indexer_q_head_dim) == (64, 128)
+    assert all(
+        item.kv_head_major_slots is head_major for item in (same, resized, merged)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +508,7 @@ def test_phase4_metadata_shape(installed) -> None:
     phase4_prefixes = (
         "vllm.v1.attention.",
         "vllm.v1.kv_cache_interface.",
+        "vllm.v1.worker.utils.",
         "vllm.model_executor.layers.attention.",
         "vllm.model_executor.layers.mhc.",
         "vllm.model_executor.layers.sparse_attn_indexer.",
@@ -490,7 +521,6 @@ def test_phase4_metadata_shape(installed) -> None:
     ]
     assert len(records) >= 30, [r.target for r in records]
     for record in records:
-        assert record.affected_versions == SUPPORTED_RANGE, record.target
         assert record.reason.strip(), record.target
         assert record.remove_when.strip(), record.target
         assert record.remove_when.strip().lower() != "todo", record.target
@@ -521,6 +551,7 @@ def test_phase4_plugin_modules_import_without_hardware(installed) -> None:
         "vllm_sail.patch.enhancement.attention.mhc",
         "vllm_sail.patch.enhancement.attention.mhc_tilelang",
         "vllm_sail.patch.enhancement.attention.kv_cache_interface",
+        "vllm_sail.patch.enhancement.attention.packed_token_cache_split",
         "vllm_sail.patch.performance.fla",
         "vllm_sail.patch.performance.fla.autotune_cache",
     ):
@@ -538,3 +569,26 @@ def test_flash_attn_package_exports_the_ppu_api(installed) -> None:
     assert package.flash_attn_varlen_func is interface.flash_attn_varlen_func
     assert package.get_scheduler_metadata is interface.get_scheduler_metadata
     assert package.compile_flash_attn_varlen_func_from_specs is None
+
+
+@pytest.mark.requires_runtime
+def test_sparse_fp8_decode_patch_registration_contract(installed):
+    from vllm.v1.attention.backends.mla import flashmla_sparse as backend
+
+    from vllm_sail.patch.enhancement.attention import flashmla_sparse_backend as plugin
+    from vllm_sail.patch.utils import original_of, patch
+
+    target = "FlashMLASparseImpl._fp8_flash_mla_kernel"
+    full_target = f"{plugin._MODULE}.{target}"
+    replacement = backend.FlashMLASparseImpl._fp8_flash_mla_kernel
+    assert replacement is plugin.fp8_flash_mla_kernel
+    assert (
+        original_of(replacement, full_target) is plugin._upstream_fp8_flash_mla_kernel
+    )
+    with pytest.raises(RuntimeError, match="already patched"):
+        patch(
+            plugin._MODULE,
+            target,
+            reason="Exercise the sparse FP8 double-install guard.",
+            remove_when="This test completes.",
+        )(replacement)

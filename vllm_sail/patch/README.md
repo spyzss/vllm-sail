@@ -38,14 +38,13 @@ from vllm_sail.patch.utils import patch
     "vllm.some_module",
     "target_function",
     reason="PPU's foo kernel needs bar; upstream hardcodes baz.",
-    affected_versions=">=0.31.0,<0.32.0",
     remove_when="upstream PR #12345 lands, which makes baz configurable.",
 )
 def target_function(arg: int) -> int:
     ...
 ```
 
-`reason`, `affected_versions` and `remove_when` are **mandatory** and validated at
+`reason` and `remove_when` are **mandatory** and validated at
 import. Generate an on-demand report from actual installation results with
 `python tools/patch_manifest.py`, or save it using `--output /tmp/patch-report.md`.
 Reports are not committed or used as test input. Each report covers only the
@@ -62,7 +61,7 @@ copying the upstream body:
 ```python
 _upstream = module.target          # captured before patching
 
-@patch("vllm.some_module", "target", reason=..., affected_versions=..., remove_when=...)
+@patch("vllm.some_module", "target", reason=..., remove_when=...)
 def target(*args, **kwargs):
     result = _upstream(*args, **kwargs)
     return adjust(result) if current_platform.is_ppu() else result
@@ -72,6 +71,13 @@ A delegating patch survives upstream refactors of the parts it does not care
 about. `patch/enhancement/custom_op_dispatch.py` is the worked example: upstream's
 `dispatch_forward` is ~35 lines of enable bookkeeping plus a platform ladder, and
 we only need one branch of the ladder.
+
+Wrapping an existing patch requires `allow_wrapping=True` and
+`@functools.wraps(current_target)` immediately below `@patch`. This is used by
+opt-in NVTX instrumentation to delegate through the DP dummy-batch scope wrapper.
+The wrapper must name the current implementation in `__wrapped__`; unrelated
+replacements and repeated installation still fail. `original_of` records the
+immediate inner implementation for each layer.
 
 When you *must* copy a body (Triton kernels, tightly interleaved logic), copy it
 **verbatim** — same name, signature, decorators, comments and unchanged lines —
@@ -87,12 +93,10 @@ That is what makes the next upstream bump a diff rather than an investigation.
 
 ### Borrowed bodies and direct source contracts
 
-The runtime pilot separates `enhancement/runtime.py` (installation, PPU dispatch
-and loaded-consumer rebinding) from `_upstream/runtime.py` (two maintained vLLM
-bodies with limited PPU changes). These bodies are not deterministically
-generated. Their source revision records reviewed provenance and does not select
-a runtime version. Bind each body to its own provider with `bind_body` so globals
-remain live; do not combine the sampler and model runner namespaces.
+Borrowed bodies are not deterministically generated. Their source revision
+records reviewed provenance and does not select a runtime version. Bind each
+body to its own provider with `bind_body` so globals remain live; keep distinct
+upstream namespaces in separate providers.
 
 CPU tests verify framework and feature behavior without importing the complete
 patch set. With `VLLM_SOURCE_ROOT` set to the pinned checkout, source tests check
@@ -123,7 +127,7 @@ comparison workflow that distinguishes unresolved source from additive targets.
 decorated Triton object is what gets installed:
 
 ```python
-@patch("vllm.some_module", "target_kernel", reason=..., affected_versions=..., remove_when=...)
+@patch("vllm.some_module", "target_kernel", reason=..., remove_when=...)
 @triton.heuristics({...})
 @triton.autotune(configs=[...], key=[...])
 @triton.jit

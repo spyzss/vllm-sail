@@ -5,8 +5,12 @@
 def install() -> None:
     from vllm_sail.patch.bugfix import (
         async_llm_shutdown,
-        glm5_next_int8_mla_dequant,
+        dp_idle_mtp_dummy_batch,
+        numa_bind_default,
+        qwen4_exp_ple_quant_scheme,
     )
 
     async_llm_shutdown.install()
-    glm5_next_int8_mla_dequant.install()
+    dp_idle_mtp_dummy_batch.install()
+    numa_bind_default.install()
+    qwen4_exp_ple_quant_scheme.install()

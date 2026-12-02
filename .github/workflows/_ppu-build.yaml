@@ -8,7 +8,7 @@ on:
         type: string
         default: ""
       build_image:
-        description: Digest-pinned SDK image (blank uses the default stack image)
+        description: Build image override (blank uses the default CI image)
         type: string
         default: ""
       vllm_ref:
@@ -19,14 +19,38 @@ on:
         description: Semicolon-separated HG architectures (blank uses ppu_15;ppu_10)
         type: string
         default: ""
-      native_reuse_run_id:
-        description: Prior trusted run whose vLLM wheel and native SAIL extensions may be reused
+      resolve_native_donors:
+        description: Look for verified native donors before building a PR
+        type: boolean
+        default: false
+      diagnostics_mode:
+        description: Diagnostics mode (blank retains full logs; public redacts console and artifacts)
         type: string
         default: ""
+    secrets:
+      ci_registry_username:
+        required: false
+      ci_registry_token:
+        required: false
     outputs:
       image:
         description: Build image recorded for downstream tests
         value: ${{ jobs.build.outputs.image }}
+      ready_epoch:
+        description: Unix epoch recorded when wheel artifacts are ready
+        value: ${{ jobs.build.outputs.ready_epoch }}
+      repo:
+        description: Actual source repository used for the build
+        value: ${{ jobs.build.outputs.repo }}
+      commit:
+        description: Full commit SHA of the actual build checkout
+        value: ${{ jobs.build.outputs.commit }}
+      branch:
+        description: Branch of the actual build checkout (empty for detached HEAD)
+        value: ${{ jobs.build.outputs.branch }}
+      tag:
+        description: Comma-separated tags pointing to the actual build commit
+        value: ${{ jobs.build.outputs.tag }}
 
 permissions:
   contents: read
@@ -34,20 +58,108 @@ permissions:
 cache-mode: none
 
 jobs:
+  resolve-image:
+    name: Resolve default build image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runtime_image: ${{ steps.images.outputs.runtime_image }}
+      allow_registry_credentials: ${{ steps.images.outputs.allow_registry_credentials }}
+    steps:
+      - name: Check out trusted CI image config
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          github-server-url: https://github.com
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/ci/ppu_ci_images.json
+            scripts/ci/ppu_ci_images.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify trusted CI revision
+        if: github.event_name != 'pull_request'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Load default CI runtime image
+        id: images
+        if: github.event_name != 'pull_request'
+        env:
+          BUILD_IMAGE_OVERRIDE: ${{ inputs.build_image }}
+        run: >-
+          python3 -I scripts/ci/ppu_ci_images.py
+          --github-output "$GITHUB_OUTPUT"
+          --build-image-override "$BUILD_IMAGE_OVERRIDE"
+
   build:
     name: PPU wheel build
+    needs: resolve-image
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     outputs:
       image: ${{ steps.image.outputs.image }}
+      ready_epoch: ${{ steps.ready.outputs.ready_epoch }}
+      repo: ${{ steps.source.outputs.repo }}
+      commit: ${{ steps.source.outputs.commit }}
+      branch: ${{ steps.source.outputs.branch }}
+      tag: ${{ steps.source.outputs.tag }}
     container:
-      image: ${{ inputs.build_image || 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80' }}
+      image: >-
+        ${{ inputs.build_image ||
+        (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
+        needs.resolve-image.outputs.runtime_image }}
+      credentials:
+        username: >-
+          ${{ github.repository == 'vllm-project/vllm-sail' &&
+          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
+          (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
+          secrets.ci_registry_username || '' }}
+        password: >-
+          ${{ github.repository == 'vllm-project/vllm-sail' &&
+          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
+          (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
+          secrets.ci_registry_token || '' }}
     env:
-      VLLM_SAIL_BUILD_IMAGE: ${{ inputs.build_image || 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80' }}
+      VLLM_SAIL_BUILD_IMAGE: >-
+        ${{ inputs.build_image ||
+        (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
+        needs.resolve-image.outputs.runtime_image }}
       VLLM_REF: ${{ inputs.vllm_ref }}
       PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10' }}
       ARTIFACT_DIR: ${{ github.workspace }}/artifacts
     steps:
+      - name: Record actual image ID for a tagged build image
+        id: build-image-id
+        if: ${{ !contains(env.VLLM_SAIL_BUILD_IMAGE, '@') }}
+        continue-on-error: true
+        shell: bash
+        env:
+          CONTAINER_ID: ${{ job.container.id }}
+        run: |
+          set -euo pipefail
+          [[ "$CONTAINER_ID" =~ ^[0-9a-f]{64}$ ]]
+          # The hosted runner mounts its Docker socket into the job container.
+          # Inspect the running container by ID; a tag may have moved since pull.
+          curl --fail --silent --show-error --max-time 10 --noproxy '*' \
+            --unix-socket /var/run/docker.sock --get \
+            --data-urlencode "filters={\"id\":[\"$CONTAINER_ID\"]}" \
+            http://localhost/containers/json | python3 -c '
+          import json, os, re, sys
+
+          (container,) = json.load(sys.stdin)
+          image_id = container["ImageID"]
+          if container["Id"] != os.environ["CONTAINER_ID"] or not re.fullmatch(
+              r"sha256:[0-9a-f]{64}", image_id
+          ):
+              sys.exit("Docker did not report an immutable ID for the job image")
+          print(f"image_id={image_id}")
+          ' >> "$GITHUB_OUTPUT"
+
       - name: Disable internal GitHub mirror rewrite
         shell: bash
         run: |
@@ -56,17 +168,17 @@ jobs:
           # place it makes actions/checkout fetch from the internal mirror and
           # fail, so strip only the github.com rewrites before checkout.
           for scope in system global; do
-            echo "=== ${scope} insteadOf before ==="
-            git config --${scope} --get-regexp '^url\..*\.insteadof$' 2>/dev/null || true
             while IFS= read -r section; do
               [ -n "${section}" ] || continue
               git config --${scope} --unset-all "${section}.insteadOf" 2>/dev/null || true
             done < <(git config --${scope} --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '$2 ~ /github\.com/ {sub(/\.insteadof$/, "", $1); print $1}')
           done
-          echo "=== insteadOf after (system) ==="
-          git config --system --get-regexp '^url\..*\.insteadof$' 2>/dev/null || echo none
-          echo "=== insteadOf after (global) ==="
-          git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null || echo none
+          for scope in system global; do
+            if git config --${scope} --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '$2 ~ /github\.com/ {found=1} END {exit !found}'; then
+              echo "::error::github.com insteadOf rewrite still active in ${scope} git config"
+              exit 1
+            fi
+          done
 
       - name: Require disabled cache access
         uses: actions/github-script@v7
@@ -75,35 +187,148 @@ jobs:
             if (process.env.ACTIONS_CACHE_MODE !== 'none') {
               core.setFailed('PPU CI requires cache-mode: none');
             }
+      - name: Check out donor selection code
+        if: inputs.resolve_native_donors
+        id: donor-checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          github-server-url: https://github.com
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Resolve native wheel candidates
+        if: steps.donor-checkout.outcome == 'success'
+        id: donors
+        timeout-minutes: 3
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.pr_head_sha || github.sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$WORKFLOW_SHA"
+          python3 -m scripts.ci.ppu_wheel_donors
+
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
           github-server-url: https://github.com
+          repository: ${{ github.repository }}
           ref: ${{ inputs.pr_head_sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify checked-out revision
         env:
           EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
 
+      - name: Record actual build source
+        id: source
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          commit="$(git -c safe.directory="$PWD" rev-parse HEAD)"
+          branch="$(git -c safe.directory="$PWD" symbolic-ref --quiet --short HEAD || true)"
+          tag="$(git -c safe.directory="$PWD" tag --points-at HEAD | paste -sd ',' -)"
+          printf 'repo=%s\ncommit=%s\nbranch=%s\ntag=%s\n' \
+            "$SOURCE_REPO" "$commit" "$branch" "$tag" >> "$GITHUB_OUTPUT"
+
       - name: Record build image for downstream tests
         id: image
         run: printf 'image=%s\n' "$VLLM_SAIL_BUILD_IMAGE" >> "$GITHUB_OUTPUT"
 
-      - name: Download native wheel donor
-        if: inputs.native_reuse_run_id != ''
+      - name: Download native wheel donor 1
+        id: donor-1
+        if: steps.donors.outputs.run_1 != '' && steps.donors.outputs.artifact_1 != ''
+        timeout-minutes: 3
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: ppu-wheels-${{ inputs.native_reuse_run_id }}
-          path: artifacts/native-reuse
+          artifact-ids: ${{ steps.donors.outputs.artifact_1 }}
+          path: ${{ runner.temp }}/ppu-native-donors/1
+          merge-multiple: true
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.native_reuse_run_id }}
+          run-id: ${{ steps.donors.outputs.run_1 }}
+
+      - name: Download native wheel donor 2
+        id: donor-2
+        if: steps.donors.outputs.run_2 != '' && steps.donors.outputs.artifact_2 != ''
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.donors.outputs.artifact_2 }}
+          path: ${{ runner.temp }}/ppu-native-donors/2
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.donors.outputs.run_2 }}
+
+      - name: Download native wheel donor 3
+        id: donor-3
+        if: steps.donors.outputs.run_3 != '' && steps.donors.outputs.artifact_3 != ''
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.donors.outputs.artifact_3 }}
+          path: ${{ runner.temp }}/ppu-native-donors/3
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.donors.outputs.run_3 }}
+
+      - name: Download upstream vLLM wheel donor
+        id: donor-upstream
+        if: steps.donors.outputs.run_upstream != '' && steps.donors.outputs.artifact_upstream != ''
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.donors.outputs.artifact_upstream }}
+          path: ${{ runner.temp }}/ppu-native-donors/upstream
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.donors.outputs.run_upstream }}
 
       - name: Build or repackage wheels
+        shell: bash
         env:
-          VLLM_SAIL_NATIVE_REUSE_DIR: ${{ inputs.native_reuse_run_id != '' && format('{0}/artifacts/native-reuse', github.workspace) || '' }}
-        run: bash scripts/ci/build_ppu_wheels.sh
+          # Hosted runners reach the upstream Rust distribution directly.
+          RUSTUP_DIST_SERVER: https://static.rust-lang.org
+          RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+          VLLM_SAIL_NATIVE_REUSE_ROOT: ${{ runner.temp }}/ppu-native-donors
+          SOURCE_1: ${{ steps.donor-1.outcome == 'success' && steps.donors.outputs.source_1 || '' }}
+          SOURCE_2: ${{ steps.donor-2.outcome == 'success' && steps.donors.outputs.source_2 || '' }}
+          SOURCE_3: ${{ steps.donor-3.outcome == 'success' && steps.donors.outputs.source_3 || '' }}
+          VLLM_SAIL_SANITIZE_PUBLIC_BUILD: ${{ inputs.diagnostics_mode == 'public' && '1' || '0' }}
+          SOURCE_UPSTREAM: ${{ steps.donor-upstream.outcome == 'success' && steps.donors.outputs.source_upstream || '' }}
+          VLLM_SAIL_BUILD_IMAGE_ID: ${{ steps.build-image-id.outputs.image_id }}
+        run: |
+          set -eu
+          verified="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
+          if [ -n "${VLLM_REF:-}" ] && [ "${VLLM_REF}" != "${verified}" ]; then
+            export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${VLLM_REF}"
+          fi
+          slot=0
+          for source in "${SOURCE_1:-}" "${SOURCE_2:-}" "${SOURCE_3:-}"; do
+            slot=$((slot + 1))
+            if [ -n "${source}" ] && printf '%s' "${source}" | grep -Eq '^[0-9a-f]{40}$'; then
+              mkdir -p "${VLLM_SAIL_NATIVE_REUSE_ROOT}"
+              printf '%s\n' "$source" > "$VLLM_SAIL_NATIVE_REUSE_ROOT/$slot.source"
+            fi
+          done
+          source="${SOURCE_UPSTREAM:-}"
+          if printf '%s' "$source" | grep -Eq '^[0-9a-f]{40}$'; then
+            mkdir -p "${VLLM_SAIL_NATIVE_REUSE_ROOT}"
+            printf '%s\n' "$source" > "$VLLM_SAIL_NATIVE_REUSE_ROOT/upstream.source"
+          fi
+          # Older checkouts still understand the single-donor input.
+          if [ -n "${VLLM_SAIL_NATIVE_REUSE_ROOT:-}" ] && [ -f "$VLLM_SAIL_NATIVE_REUSE_ROOT/1.source" ]; then
+            export VLLM_SAIL_NATIVE_REUSE_DIR="$VLLM_SAIL_NATIVE_REUSE_ROOT/1"
+          fi
+          bash scripts/ci/build_ppu_wheels.sh
 
       - name: Upload wheels
         if: success()
@@ -115,8 +340,33 @@ jobs:
           retention-days: 14
           overwrite: true
 
+      - name: Record wheel readiness epoch
+        id: ready
+        if: success()
+        run: printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Sanitize public build diagnostics
+        id: sanitize_diagnostics
+        if: always() && inputs.diagnostics_mode == 'public'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf artifacts/logs
+          raw_tmp="$(mktemp "${RUNNER_TEMP:-/tmp}/raw-build-manifest.XXXXXX")"
+          if [ -f artifacts/build-manifest.txt ]; then
+            mv artifacts/build-manifest.txt "${raw_tmp}"
+          else
+            : > "${raw_tmp}"
+          fi
+          rm -f artifacts/build-manifest.txt
+          python_bin="$(command -v python3 || command -v python)"
+          "${python_bin}" scripts/ci/ppu_upstream_post_merge.py sanitize-build-manifest \
+            --input "${raw_tmp}" \
+            --output artifacts/build-manifest.txt
+          rm -f "${raw_tmp}"
+
       - name: Upload build diagnostics
-        if: always()
+        if: always() && inputs.diagnostics_mode != 'public'
         uses: actions/upload-artifact@v4
         with:
           name: ppu-build-diagnostics-${{ github.run_id }}
@@ -124,5 +374,15 @@ jobs:
           path: |
             artifacts/logs/**
             artifacts/build-manifest.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload sanitized public build diagnostics
+        if: always() && inputs.diagnostics_mode == 'public' && steps.sanitize_diagnostics.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-build-diagnostics-${{ github.run_id }}
+          overwrite: true
+          path: artifacts/build-manifest.txt
           if-no-files-found: warn
           retention-days: 14

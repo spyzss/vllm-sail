@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from tests.support.modules import load_patch
-from tests.support.source import assert_accepts_upstream_keywords
+from tests.support.source import assert_accepts_upstream_keywords, function
 
 PATCH = "vllm_sail/patch/enhancement/attention/mla_indexer.py"
 TARGET = "vllm.v1.attention.backends.mla.indexer"
@@ -32,6 +32,7 @@ def builder_factory(modules, patch_utils_module):
         capability=89,
         text_heads=32,
         kpool=1,
+        max_tokens=4096,
     ):
         calls = []
 
@@ -49,6 +50,7 @@ def builder_factory(modules, patch_utils_module):
                 self.num_sms = 3
                 self.scheduler_metadata_buffer = NS(shape=("upstream",))
                 self.vllm_config = NS(
+                    scheduler_config=NS(max_num_batched_tokens=max_tokens),
                     model_config=NS(
                         hf_config=NS(model_type="multimodal_wrapper"),
                         hf_text_config=NS(
@@ -56,7 +58,7 @@ def builder_factory(modules, patch_utils_module):
                             index_head_dim=128,
                             index_kpool=kpool,
                         ),
-                    )
+                    ),
                 )
 
             @staticmethod
@@ -135,12 +137,40 @@ def builder_factory(modules, patch_utils_module):
                     TARGET,
                     name,
                     reason="Reject a second query-layout override.",
-                    affected_versions=">=0.33.0,<0.34.0",
                     remove_when="The platform exposes query-layout capabilities.",
                 )(lambda: False)
         return provider.DeepseekV32IndexerMetadataBuilder, calls
 
     return make
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("capability", [80, 89])
+def test_fused_mqa_topk_schema_does_not_select_sm100_on_ppu(
+    upstream_source_root, capability
+):
+    """CUDA-compatible identity and stub schemas must not bypass real SM100 device gating."""
+
+    class Ops:
+        def __getattr__(self, name):
+            raise AssertionError(
+                "PPU must not probe or invoke the uncompiled fused MQA op"
+            )
+
+    available = function(
+        upstream_source_root
+        / "vllm/model_executor/kernels/attention/dsa/fused_mqa_topk.py",
+        "fused_mqa_topk_available",
+        {
+            "current_platform": NS(
+                is_cuda=lambda: True,
+                is_device_capability_family=lambda family: capability // 10
+                == family // 10,
+            ),
+            "torch": NS(ops=NS(_C=Ops())),
+        },
+    )
+    assert available() is False
 
 
 def test_ppu_fp4_constructor_delegates_then_adds_fork_state(builder_factory):
@@ -161,10 +191,21 @@ def test_ppu_fp8_constructor_keeps_geometry_and_reserves_sail_schedule(builder_f
     builder_cls, _ = builder_factory(ppu=True, fp4=False)
     builder = builder_cls("config")
 
-    assert builder.supports_varlen is True
+    assert builder.supports_varlen is False
+    assert builder.use_flattening is True
     assert builder.indexer_n_head == 64
     assert builder.indexer_q_head_dim == 128
     assert builder.num_sms == 7
+    assert builder.scheduler_metadata_buffer.shape == (7 * 8 + 1, 2)
+
+
+@pytest.mark.parametrize("max_tokens", [16, 4096, 8192])
+def test_fp4_schedule_shape_is_independent_of_query_batch(builder_factory, max_tokens):
+    builder_cls, _ = builder_factory(ppu=True, fp4=True, max_tokens=max_tokens)
+    builder = builder_cls("config")
+    # DeepGEMM-for-sail #214 returns fixed-size grouped FP4 metadata
+    # [num_sms * tb_per_cu + 1, 2]; expanded query rows (including MTP) no
+    # longer grow the schedule, so the buffer must not reserve for them.
     assert builder.scheduler_metadata_buffer.shape == (7 * 8 + 1, 2)
 
 

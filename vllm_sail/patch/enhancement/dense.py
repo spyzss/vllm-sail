@@ -16,7 +16,6 @@ from vllm_sail.patch.utils import patch
 logger = init_logger(__name__)
 _META = dict(
     reason="PPU BF16 dense DeepGEMM needs a platform dispatch hook and fake implementation.",
-    affected_versions=">=0.32.0,<0.33.0",
     remove_when="Unquantized dense GEMM supports backend registration.",
 )
 
@@ -27,13 +26,12 @@ def ppu_unquantized_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ):
-    # PPU NOTE: when VLLM_PPU_DENSE_BF16_DEEPGEMM is enabled, route K-major
-    # BF16 dense GEMMs on PPU 1.5 to DeepGEMM; everything else keeps the
-    # default acblas path (F.linear).
+    # PPU NOTE: when VLLM_SAIL_DENSE_BF16_DEEPGEMM is enabled (default on M890+,
+    # opt-in on 810E), route K-major BF16 dense GEMMs to DeepGEMM; everything
+    # else keeps the default acblas path (F.linear).
     from vllm_sail.utils.deep_gemm import should_use_deepgemm_for_bf16_linear
 
     if should_use_deepgemm_for_bf16_linear(x, weight, bias):
-        logger.info_once("Using PPU DeepGEMM for unquantized BF16 dense GEMM")
         return torch.ops.vllm.ppu_bf16_deepgemm_linear(x, weight, bias)
     return torch.nn.functional.linear(x, weight, bias)
 
@@ -43,6 +41,10 @@ def ppu_bf16_deepgemm_linear_impl(
 ) -> torch.Tensor:
     from vllm_sail.utils.deep_gemm import bf16_dense_linear
 
+    # Log here, not in the dispatch: the dispatch runs inside the fullgraph
+    # capture region, where Dynamo rejects logging.Logger calls (non-export).
+    # The custom-op impl is opaque to Dynamo and executes eagerly.
+    logger.info_once("Using PPU DeepGEMM for unquantized BF16 dense GEMM")
     return bf16_dense_linear(x, weight, bias)
 
 

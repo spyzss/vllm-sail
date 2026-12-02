@@ -19,6 +19,8 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/ci/ppu_ci_deps.sh
+source "${ROOT_DIR}/scripts/ci/ppu_ci_deps.sh"
 # Prevent image defaults from masking the installed version or changing frontend.
 unset VLLM_VERSION
 export VLLM_USE_RUST_FRONTEND=0 VLLM_USE_RUST_BENCH=0
@@ -54,9 +56,16 @@ EXPECTED_VLLM_COMMIT="${EXPECTED_VLLM_COMMIT:?EXPECTED_VLLM_COMMIT is required}"
 EXPECTED_SAIL_COMMIT="${EXPECTED_SAIL_COMMIT:?EXPECTED_SAIL_COMMIT is required}"
 python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" verify "${WHEELS_DIR}"
 if [[ "${REQUIRE_PR_ARTIFACT}" == "true" ]]; then
-    python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" verify "${WHEELS_DIR}" \
+    if ! python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" verify "${WHEELS_DIR}" \
         --vllm-commit "${EXPECTED_VLLM_COMMIT}" \
-        --sail-commit "${EXPECTED_SAIL_COMMIT}"
+        --sail-commit "${EXPECTED_SAIL_COMMIT}"; then
+        echo "PPU E2E SMOKE UNVERIFIED: wheel manifest does not match required PR/upstream commits" >&2
+        exit 1
+    fi
+elif ! python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" verify "${WHEELS_DIR}" \
+    --vllm-commit "${EXPECTED_VLLM_COMMIT}"; then
+    echo "PPU E2E SMOKE UNVERIFIED: wheel manifest does not match expected vLLM commit ${EXPECTED_VLLM_COMMIT}" >&2
+    exit 1
 fi
 # Match the vLLM wheel first, excluding the vllm_sail wheel (underscore prefix).
 mapfile -t vllm_wheels < <(
@@ -73,10 +82,10 @@ export PIP_CONSTRAINT="/tmp/ppu-smoke-image-constraints.txt"
 python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" capture \
     --sdk /usr/local/PPU_SDK --output /tmp/ppu-smoke-image-stack.json \
     --constraints "${PIP_CONSTRAINT}"
-python -m pip install --no-deps --force-reinstall "${vllm_wheels[0]}"
-python -m pip install --no-deps --force-reinstall "${sail_wheels[0]}"
+python -m pip install --no-index --no-deps --force-reinstall "${vllm_wheels[0]}"
+python -m pip install --no-index --no-deps --force-reinstall "${sail_wheels[0]}"
 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-    python -m pip install -r "${ROOT_DIR}/requirements/ci-runtime.txt"
+    ppu_ci_install_wheel_dependency transformers ''
 python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output /tmp/ppu-smoke-image-stack.json
 
@@ -86,7 +95,7 @@ unset PYTHONPATH
 python - <<'PY'
 from vllm_sail.compat import check_vllm_compatibility
 
-check_vllm_compatibility(force=True)
+check_vllm_compatibility(force=True, strict=True)
 PY
 
 log "collect_env"

@@ -14,7 +14,6 @@ from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 
 _MODULE = "vllm.v1.attention.backends.fa_utils"
-_AFFECTED = ">=0.32.0,<0.33.0"
 
 
 def get_flash_attn_version(
@@ -22,9 +21,6 @@ def get_flash_attn_version(
     head_size: int | None = None,
     head_size_v: int | None = None,
     has_sinks: bool = False,
-    requires_softcap: bool = False,
-    kv_cache_block_size: int | None = None,
-    supports_fa4_hd256: bool = False,
 ) -> int | None:
     if current_platform.is_xpu():
         return 2
@@ -126,21 +122,6 @@ def get_flash_attn_version(
             )
             fa_version = 2
 
-        if fa_version == 4 and uses_fa4_hd256_kernel(head_size, head_size_v):
-            if not supports_fa4_hd256:
-                fa_version = 2
-            elif (
-                reason := _fa4_hd256_fallback_reason(
-                    has_sinks, requires_softcap, kv_cache_block_size, vllm_config
-                )
-            ) is not None:
-                logger.warning_once(
-                    "FA4's Blackwell head_size=256 kernel does not support %s, "
-                    "defaulting to FA version 2.",
-                    reason,
-                )
-                fa_version = 2
-
         # FA4 head dimensions on Blackwell are limited by TMEM capacity.
         if (
             fa_version == 4
@@ -160,8 +141,8 @@ def get_flash_attn_version(
             fa_version = 2
 
         if not is_fa_version_supported(fa_version):
-            logger.error(
-                "Cannot use FA version %d is not supported due to %s",
+            logger.warning_once(
+                "FlashAttention %d is not supported (%s); it will not be used.",
                 fa_version,
                 fa_version_unsupported_reason(fa_version),
             )
@@ -176,7 +157,6 @@ get_flash_attn_version = patch(
     _MODULE,
     "get_flash_attn_version",
     reason="PPU prefers FA3 before applying configuration and compatibility fallbacks, including ALiBi.",
-    affected_versions=_AFFECTED,
     remove_when="The FlashAttention capability resolver supports PPU through a platform hook.",
 )(bind_body(get_flash_attn_version, _fa_utils))
 
@@ -188,9 +168,6 @@ def flash_attn_supports_kv_cache_dtype(
     head_size: int | None = None,
     head_size_v: int | None = None,
     has_sinks: bool = False,
-    requires_softcap: bool = False,
-    kv_cache_block_size: int | None = None,
-    supports_fa4_hd256: bool = False,
 ) -> bool:
     if kv_cache_dtype == "fp8_e5m2":
         return False
@@ -201,16 +178,17 @@ def flash_attn_supports_kv_cache_dtype(
         head_size=head_size,
         head_size_v=head_size_v,
         has_sinks=has_sinks,
-        requires_softcap=requires_softcap,
-        kv_cache_block_size=kv_cache_block_size,
-        supports_fa4_hd256=supports_fa4_hd256,
+    )
+    is_sm90 = current_platform.is_device_capability_family(90)
+    sm90_fp8_kv_supported = fa_version == 3 or (
+        fa_version == 4 and head_size in (None, 512) and head_size_v in (None, 512)
     )
     # PPU MODIFICATION: begin
     if current_platform.is_ppu():
         # PPU FA3 takes q/k/v descales; sm_80 has no FP8 tensor support.
         return fa_version == 3 and current_platform.supports_fp8()
     # PPU MODIFICATION: end
-    return (fa_version == 3 and current_platform.is_device_capability_family(90)) or (
+    return (sm90_fp8_kv_supported and is_sm90) or (
         fa_version == 4 and current_platform.is_device_capability_family(100)
     )
 
@@ -219,7 +197,6 @@ flash_attn_supports_kv_cache_dtype = patch(
     _MODULE,
     "flash_attn_supports_kv_cache_dtype",
     reason="PPU 1.5 FA3 supports FP8 descales; the NVIDIA SM90 gate excludes PPU.",
-    affected_versions=_AFFECTED,
     remove_when="The FlashAttention capability resolver supports PPU through a platform hook.",
 )(bind_body(flash_attn_supports_kv_cache_dtype, _fa_utils))
 
@@ -245,6 +222,5 @@ for _name, _consumers in _CONSUMERS.items():
                 _consumer,
                 _name,
                 reason="A preloaded attention consumer must use PPU FA capabilities.",
-                affected_versions=_AFFECTED,
                 remove_when="Attention consumers resolve FA capabilities through their provider module.",
             )(_replacement)

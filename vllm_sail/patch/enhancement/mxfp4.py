@@ -10,7 +10,9 @@ priority lists and activation keys are already covered by
 
 * ``Mxfp4Config`` gains ``fp8_channelwise_layers`` (PPU dense layers quantized
   FP8 channelwise via a CompressedTensors scheme), reads ``ignore`` /
-  ``fp8_channelwise_layers`` in ``from_config``, routes ignored ``RoutedExperts``
+  ``fp8_channelwise_layers`` and carries ``ple_quant_scheme`` (consumed by
+  ``bugfix/qwen4_exp_ple_quant_scheme``) in ``from_config``, routes ignored
+  ``RoutedExperts``
   to ``UnquantizedFusedMoEMethod`` (mixed-precision MTP blocks and the BF16
   tail experts of Step5), and remaps the ignore and channelwise lists in
   ``apply_vllm_mapper``.
@@ -37,7 +39,6 @@ if TYPE_CHECKING:
 
 _QMODULE = "vllm.model_executor.layers.quantization.mxfp4"
 _OMODULE = "vllm.model_executor.layers.fused_moe.oracle.mxfp4"
-AFFECTED_VERSIONS = ">=0.32.0,<0.33.0"
 
 # Explicit per-kind member lists, keyed by the kernel path each member takes:
 # "w4a16" reuses MARLIN's 16-bit activation packing, "w4a16mma" is DeepGEMM's
@@ -61,11 +62,14 @@ _PPU_BACKEND_NAMES = tuple(
 REASON_CONFIG = (
     "The fork adds fp8_channelwise_layers to Mxfp4Config (PPU dense layers "
     "quantized FP8 channelwise), reads 'ignore'/'fp8_channelwise_layers' in "
-    "from_config, routes ignored RoutedExperts to UnquantizedFusedMoEMethod "
-    "for mixed-precision checkpoints (matching both the runtime "
-    "'.routed_experts' prefix and the checkpoint 'experts' prefix), and "
-    "remaps the ignore/channelwise lists in apply_vllm_mapper; upstream has "
-    "none of this, so BF16 expert layers get half-width packed FP4 params."
+    "from_config, carries 'ple_quant_scheme' for the PLE FP8 dispatch "
+    "(bugfix/qwen4_exp_ple_quant_scheme; upstream from_config drops it and "
+    "one patch per target forbids a second from_config replacement), routes "
+    "ignored RoutedExperts to UnquantizedFusedMoEMethod for mixed-precision "
+    "checkpoints (matching both the runtime '.routed_experts' prefix and the "
+    "checkpoint 'experts' prefix), and remaps the ignore/channelwise lists "
+    "in apply_vllm_mapper; upstream has none of this, so BF16 expert layers "
+    "get half-width packed FP4 params."
 )
 REASON_METHOD_SELECT = (
     "PPU runs MXFP4 as W4A4 (mxfp4 activations) on sm90+ and W4A16 on sm80; "
@@ -89,59 +93,50 @@ REMOVE_WHEN = (
 )
 
 METADATA = (
-    (f"{_QMODULE}.Mxfp4Config.__init__", REASON_CONFIG, AFFECTED_VERSIONS, REMOVE_WHEN),
+    (f"{_QMODULE}.Mxfp4Config.__init__", REASON_CONFIG, REMOVE_WHEN),
     (
         f"{_QMODULE}.Mxfp4Config.from_config",
         REASON_CONFIG,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_QMODULE}.Mxfp4Config.get_quant_method",
         REASON_CONFIG,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_QMODULE}.Mxfp4Config.apply_vllm_mapper",
         REASON_CONFIG,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_QMODULE}.GptOssMxfp4MoEMethod.__init__",
         REASON_METHOD_SELECT,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_QMODULE}.Mxfp4MoEMethod.get_fused_moe_quant_config",
         REASON_QUANT_CONFIG,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_OMODULE}.make_mxfp4_moe_quant_config",
         REASON_ORACLE,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_OMODULE}.convert_weight_to_mxfp4_moe_kernel_format",
         REASON_ORACLE,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_OMODULE}.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format",
         REASON_ORACLE,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
     (
         f"{_OMODULE}.mxfp4_round_up_hidden_size_and_intermediate_size",
         REASON_ORACLE,
-        AFFECTED_VERSIONS,
         REMOVE_WHEN,
     ),
 )
@@ -180,6 +175,7 @@ def install() -> None:
     )
 
     _upstream_config_init = _quant.Mxfp4Config.__init__
+    _upstream_from_config = _quant.Mxfp4Config.from_config
     _upstream_get_quant_method = _quant.Mxfp4Config.get_quant_method
     _upstream_apply_mapper = _quant.Mxfp4Config.apply_vllm_mapper
     _upstream_gptoss_init = _quant.GptOssMxfp4MoEMethod.__init__
@@ -193,7 +189,6 @@ def install() -> None:
         _QMODULE,
         "Mxfp4Config.__init__",
         reason=REASON_CONFIG,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _config_init(
@@ -208,26 +203,32 @@ def install() -> None:
         _QMODULE,
         "Mxfp4Config.from_config",
         reason=REASON_CONFIG,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _from_config(cls, config):
         from vllm.platforms import current_platform
 
-        ignored_layers = config.get("ignore") if isinstance(config, dict) else None
-        fp8_channelwise_layers = None
-        if current_platform.is_ppu() and isinstance(config, dict):
-            fp8_channelwise_layers = config.get("fp8_channelwise_layers")
-        return cls(
-            ignored_layers=ignored_layers,
-            fp8_channelwise_layers=fp8_channelwise_layers,
-        )
+        # Delegate instead of rebuilding cls(...): keep whatever the captured
+        # upstream (or an earlier replacement) attached to the instance.
+        instance = _upstream_from_config.__func__(cls, config)
+        if isinstance(config, dict):
+            instance.ignored_layers = config.get("ignore")
+            # Upstream from_config drops this key; the PLE FP8 dispatch in
+            # bugfix/qwen4_exp_ple_quant_scheme reads it off the instance.
+            # One patch per target, so the attachment lives here.
+            scheme = config.get("ple_quant_scheme")
+            if scheme is not None:
+                instance.ple_quant_scheme = scheme
+            if current_platform.is_ppu():
+                instance.fp8_channelwise_layers = (
+                    config.get("fp8_channelwise_layers") or []
+                )
+        return instance
 
     @patch(
         _QMODULE,
         "Mxfp4Config.get_quant_method",
         reason=REASON_CONFIG,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _get_quant_method(self, layer: torch.nn.Module, prefix: str):
@@ -288,7 +289,6 @@ def install() -> None:
         _QMODULE,
         "Mxfp4Config.apply_vllm_mapper",
         reason=REASON_CONFIG,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _apply_vllm_mapper(self, hf_to_vllm_mapper) -> None:
@@ -329,7 +329,6 @@ def install() -> None:
         _QMODULE,
         "GptOssMxfp4MoEMethod.__init__",
         reason=REASON_METHOD_SELECT,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _gptoss_init(self, moe) -> None:
@@ -343,7 +342,6 @@ def install() -> None:
         _QMODULE,
         "Mxfp4MoEMethod.get_fused_moe_quant_config",
         reason=REASON_QUANT_CONFIG,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _get_fused_moe_quant_config(self, layer):
@@ -365,7 +363,6 @@ def install() -> None:
         _OMODULE,
         "make_mxfp4_moe_quant_config",
         reason=REASON_ORACLE,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _make_quant_config(
@@ -519,7 +516,6 @@ def install() -> None:
         _OMODULE,
         "convert_weight_to_mxfp4_moe_kernel_format",
         reason=REASON_ORACLE,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _convert_weight(
@@ -537,12 +533,6 @@ def install() -> None:
         activation_key=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16"):
-            import vllm.envs as envs
-
-            if (envs.VLLM_MARLIN_INPUT_DTYPE or "").lower() in ("int8", "fp8"):
-                raise ValueError(
-                    "PPU MXFP4 BF16 experts require 16-bit activation weight packing; unset VLLM_MARLIN_INPUT_DTYPE."
-                )
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
         if mxfp4_backend in _ppu_backends("w4a16mma"):
             from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
@@ -599,7 +589,6 @@ def install() -> None:
         _OMODULE,
         "convert_gpt_oss_weight_to_mxfp4_moe_kernel_format",
         reason=REASON_ORACLE,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _convert_gpt_oss_weight(
@@ -616,12 +605,6 @@ def install() -> None:
         _cache_permute_indices: dict | None = None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16"):
-            import vllm.envs as envs
-
-            if (envs.VLLM_MARLIN_INPUT_DTYPE or "").lower() in ("int8", "fp8"):
-                raise ValueError(
-                    "PPU MXFP4 BF16 experts require 16-bit activation weight packing; unset VLLM_MARLIN_INPUT_DTYPE."
-                )
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
         if mxfp4_backend in _ppu_backends("w4a16mma"):
             from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
@@ -677,7 +660,6 @@ def install() -> None:
         _OMODULE,
         "mxfp4_round_up_hidden_size_and_intermediate_size",
         reason=REASON_ORACLE,
-        affected_versions=AFFECTED_VERSIONS,
         remove_when=REMOVE_WHEN,
     )
     def _round_up_sizes(

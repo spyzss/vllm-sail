@@ -31,12 +31,12 @@ import functools
 import torch
 from vllm.models.step5.nvidia import flashinfer_sparse as _sparse
 from vllm.models.step5.nvidia.flashinfer_sparse import Step5FlashInferSparse
-from vllm.models.step5.nvidia.ops import (
+from vllm.models.step5.common.ops import (
     indexer_norm_rope as _indexer,
-    qkv_indexer_norm_rope as _joint,
     sparse_indexer as _pack,
 )
-from vllm.models.step5.nvidia.sparse_summary_cache import (
+from vllm.models.step5.nvidia.ops import qkv_indexer_norm_rope as _joint
+from vllm.models.step5.common.sparse_summary_cache import (
     Step5SparseSummaryCacheLayer,
 )
 
@@ -44,7 +44,6 @@ from vllm_sail.models.step5.ops import soft_fp8
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
 
-_AFFECTED = ">=0.32.0,<0.33.0"
 _REASON = (
     "VLLM_STEP5_INDEXER_FP8_AS_FP16=1 stores E4M3-quantized values as FP16, "
     "using FP16 dot products with FP32 accumulation; the main attention KV cache "
@@ -59,7 +58,7 @@ _REMOVE_WHEN = (
 _upstream_indexer_norm_rope = _indexer.indexer_norm_rope
 _upstream_qkv_indexer_norm_rope = _joint.qkv_indexer_norm_rope
 _upstream_pack_summaries = _pack._pack_summaries
-_upstream_get_kv_cache_spec = Step5SparseSummaryCacheLayer.get_kv_cache_spec
+_upstream_get_kv_cache_config = Step5SparseSummaryCacheLayer.get_kv_cache_config
 _upstream_decode_logits = Step5FlashInferSparse.decode_logits
 _upstream_logits = Step5FlashInferSparse.logits
 
@@ -69,12 +68,11 @@ def _install(module: str, name: str, replacement) -> None:
         module,
         name,
         reason=_REASON,
-        affected_versions=_AFFECTED,
         remove_when=_REMOVE_WHEN,
     )(replacement)
 
 
-# Copied from vllm.models.step5.nvidia.ops.indexer_norm_rope.indexer_norm_rope.
+# Copied from vllm.models.step5.common.ops.indexer_norm_rope.indexer_norm_rope.
 def indexer_norm_rope(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -314,7 +312,7 @@ def qkv_indexer_norm_rope(
     return q.transpose(0, 1), k, w.transpose(0, 1), main_q, main_k, main_v
 
 
-# Copied from vllm.models.step5.nvidia.ops.sparse_indexer._pack_summaries.
+# Copied from vllm.models.step5.common.ops.sparse_indexer._pack_summaries.
 def _pack_summaries(
     mean, block_table, regions, slots=None, seq_lens=None, num_sms=0, *, live_only=False
 ):
@@ -531,12 +529,12 @@ _fp16_logits = bind_body(logits, _sparse)
 # Device helpers resolved by _pack_summary_pages through module globals; with
 # byte summaries they compute upstream's offsets.
 _install(
-    "vllm.models.step5.nvidia.ops.sparse_indexer",
+    "vllm.models.step5.common.ops.sparse_indexer",
     "_copy_summary_page",
     soft_fp8._copy_summary_page,
 )
 _install(
-    "vllm.models.step5.nvidia.ops.sparse_indexer",
+    "vllm.models.step5.common.ops.sparse_indexer",
     "_copy_summary_tile",
     soft_fp8._copy_summary_tile,
 )
@@ -566,7 +564,7 @@ def _pack_summaries_launcher(mean, *args, **kwargs):
 # model.py imports both launchers inside its forward, so the module attributes
 # are what it calls; pack_*summary_pages resolve _pack_summaries the same way.
 _install(
-    "vllm.models.step5.nvidia.ops.indexer_norm_rope",
+    "vllm.models.step5.common.ops.indexer_norm_rope",
     "indexer_norm_rope",
     _indexer_norm_rope_launcher,
 )
@@ -576,32 +574,32 @@ _install(
     _qkv_indexer_norm_rope_launcher,
 )
 _install(
-    "vllm.models.step5.nvidia.ops.sparse_indexer",
+    "vllm.models.step5.common.ops.sparse_indexer",
     "_pack_summaries",
     _pack_summaries_launcher,
 )
 
 
 @patch(
-    "vllm.models.step5.nvidia.sparse_summary_cache",
-    "Step5SparseSummaryCacheLayer.get_kv_cache_spec",
+    "vllm.models.step5.common.sparse_summary_cache",
+    "Step5SparseSummaryCacheLayer.get_kv_cache_config",
     reason=_REASON,
-    affected_versions=_AFFECTED,
     remove_when=_REMOVE_WHEN,
 )
-def _get_kv_cache_spec(self, vllm_config):
-    spec = _upstream_get_kv_cache_spec(self, vllm_config)
+def _get_kv_cache_config(self, vllm_config):
+    layer = _upstream_get_kv_cache_config(self, vllm_config)
+    spec = layer.spec
     if soft_fp8.indexer_fp16():
         # Each region holds 256 E4M3-quantized FP16 values.
         spec = dataclasses.replace(spec, dtype=torch.float16)
-    return spec
+        return dataclasses.replace(layer, spec=spec)
+    return layer
 
 
 @patch(
     "vllm.models.step5.nvidia.flashinfer_sparse",
     "Step5FlashInferSparse.decode_logits",
     reason=_REASON,
-    affected_versions=_AFFECTED,
     remove_when=_REMOVE_WHEN,
 )
 def _decode_logits(
@@ -631,7 +629,6 @@ def _decode_logits(
     "vllm.models.step5.nvidia.flashinfer_sparse",
     "Step5FlashInferSparse.logits",
     reason=_REASON,
-    affected_versions=_AFFECTED,
     remove_when=_REMOVE_WHEN,
 )
 def _logits(

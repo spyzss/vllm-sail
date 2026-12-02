@@ -272,6 +272,14 @@ def ppu_sparse_attn_indexer(
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
 
+        # ShardQ chunk row indices map compact queries; cache writes and decode keep the original row order.
+        prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
+        if (indices := prefill_metadata.shardq_gather_indices) is not None:
+            assert candidate_blocks is None
+            prefill_q, prefill_weights = q_quant[indices], weights[indices]
+            if q_scale is not None:
+                prefill_q_scale = q_scale[indices]
+
         # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
         # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
@@ -301,10 +309,10 @@ def ppu_sparse_attn_indexer(
                     chunk.cu_seq_lens,
                 )
 
-            q_slice = q_quant[chunk.token_start : chunk.token_end]
+            q_slice = prefill_q[chunk.token_start : chunk.token_end]
             q_scale_slice = (
-                q_scale[chunk.token_start : chunk.token_end]
-                if q_scale is not None
+                prefill_q_scale[chunk.token_start : chunk.token_end]
+                if prefill_q_scale is not None
                 else None
             )
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
@@ -320,10 +328,13 @@ def ppu_sparse_attn_indexer(
 
             if is_deep_gemm_supported():
                 if use_fp4_cache:
+                    chunk_weights = prefill_weights[chunk.token_start : chunk.token_end]
+                    if chunk_weights.dtype != torch.bfloat16:
+                        chunk_weights = chunk_weights.to(torch.bfloat16)
                     logits = fp8_fp4_mqa_logits(
                         (q_slice_cast, q_scale_slice),
                         (k_quant_cast, k_scale_cast),
-                        weights[chunk.token_start : chunk.token_end],
+                        chunk_weights,
                         chunk.cu_seqlen_ks,
                         chunk.cu_seqlen_ke,
                         clean_logits=False,
@@ -334,7 +345,7 @@ def ppu_sparse_attn_indexer(
                     logits = int8_mqa_logits(
                         q_slice_cast,
                         (k_quant_cast, k_scale_cast),
-                        weights[chunk.token_start : chunk.token_end],
+                        prefill_weights[chunk.token_start : chunk.token_end],
                         chunk.cu_seqlen_ks,
                         chunk.cu_seqlen_ke,
                         clean_logits=False,
@@ -344,7 +355,7 @@ def ppu_sparse_attn_indexer(
                     logits = fp8_mqa_logits(
                         q_slice_cast,
                         (k_quant_cast, k_scale_cast),
-                        weights[chunk.token_start : chunk.token_end],
+                        prefill_weights[chunk.token_start : chunk.token_end],
                         chunk.cu_seqlen_ks,
                         chunk.cu_seqlen_ke,
                         clean_logits=False,
@@ -379,7 +390,8 @@ def ppu_sparse_attn_indexer(
 
             if _use_deep_select(logits, topk_tokens, topk_backend):
                 # Compressed rows start at each query's first K position;
-                # BF16 scores use the wheel with per-row valid lengths.
+                # BF16/FP32 scores go to the wheel unchanged, with per-row
+                # valid lengths.
                 deep_select_topk(logits, topk_tokens, row_ends, topk_indices)
             elif logits.dtype == torch.bfloat16:
                 warn_deep_select_fallback()
@@ -460,29 +472,22 @@ def ppu_sparse_attn_indexer(
             # All paged DSA policies in 4869f1e use next_n=1. Q, weights,
             # contexts and page tables must share the same query row order.
             decode_weights = weights[:num_decode_tokens]
+            if use_fp4_cache and decode_weights.dtype != torch.bfloat16:
+                decode_weights = decode_weights.to(torch.bfloat16)
             if decode_metadata.requires_padding:
                 decode_weights = pack_seq_triton(
                     decode_weights, decode_lens, pad_value=0
                 ).reshape(num_padded_tokens, -1)
-            contexts, tables, request_ids = _paged_decode_rows(
+            contexts, tables, request_ids, schedule = _paged_decode_inputs(
+                attn_metadata_narrowed,
                 seq_lens,
-                decode_metadata.block_table,
                 decode_lens,
                 next_n,
-                decode_metadata.indices,
-                decode_metadata.per_req_decode_lens,
-            )
-            schedule = get_paged_mqa_logits_metadata(
-                contexts,
                 kv_cache.shape[1],
-                get_num_sms(),
-                (
-                    1,
-                    padded_q_quant_cast.shape[-2],
-                    head_dim,
-                    torch.int8 if use_fp4_cache else q_dtype,
-                ),
-                indices=request_ids if use_fp4_cache else None,
+                padded_q_quant_cast.shape[-2],
+                head_dim,
+                q_dtype,
+                use_fp4_cache,
             )
             flat_q = padded_q_quant_cast.reshape(
                 num_padded_tokens, 1, *padded_q_quant_cast.shape[2:]
@@ -638,14 +643,79 @@ def _use_deep_select(logits, topk, backend):
     supported = can_use_deep_select(logits, topk)
     if backend == "deep_select" and not supported:
         raise RuntimeError(
-            "deep_select was requested but the SAIL BF16 wheel, device or "
+            "deep_select was requested but the SAIL DeepSelect wheel, device or "
             "shape is unsupported; FP32 logits are never rounded to BF16"
         )
     return backend in ("auto", "deep_select") and supported
 
 
+def _paged_decode_inputs(
+    step, seq_lens, decode_lens, next_n, page_size, heads, head_dim, q_dtype, fp4
+):
+    """Reuse a schedule only for the matching builder-owned decode layout."""
+    num_sms = get_num_sms()
+    geometry = (1, heads, head_dim, torch.int8 if fp4 else q_dtype)
+    metadata = step.decode
+    tables = metadata.block_table
+    rows = decode_lens.shape[0]
+    indices = metadata.indices if fp4 else None
+    if (
+        getattr(step, "_sail_paged_schedule_key", None)
+        == (page_size, num_sms, geometry, fp4)
+        and next_n == 1
+        and not metadata.requires_padding
+        and seq_lens.shape == (rows, 1)
+        and seq_lens.is_contiguous()
+        and tables.shape[0] == rows
+        and tables.is_contiguous()
+        and current_platform.is_ppu()
+    ):
+        if not fp4 and q_dtype == torch.int8:
+            if current_platform.is_device_capability((8, 0)):
+                return seq_lens, tables, None, metadata.schedule_metadata
+        elif (
+            (fp4 or q_dtype == torch.float8_e4m3fn)
+            and current_platform.is_device_capability(89)
+            and (
+                not fp4
+                or (
+                    indices is not None
+                    and indices.shape == (rows,)
+                    and indices.is_contiguous()
+                )
+            )
+        ):
+            return (
+                seq_lens,
+                tables,
+                indices,
+                metadata.schedule_metadata,
+            )
+
+    contexts, tables, request_ids = _paged_decode_rows(
+        seq_lens,
+        tables,
+        decode_lens,
+        next_n,
+        indices,
+        metadata.per_req_decode_lens,
+        need_request_ids=fp4,
+    )
+    schedule = get_paged_mqa_logits_metadata(
+        contexts, page_size, num_sms, geometry, indices=request_ids if fp4 else None
+    )
+    return contexts, tables, request_ids if fp4 else None, schedule
+
+
 def _paged_decode_rows(
-    seq_lens, block_table, decode_lens, next_n, indices, per_req_decode_lens=None
+    seq_lens,
+    block_table,
+    decode_lens,
+    next_n,
+    indices,
+    per_req_decode_lens=None,
+    *,
+    need_request_ids=True,
 ):
     """Request-major [Q,1] rows, including safe, separately labelled padding."""
     batch = decode_lens.shape[0]
@@ -668,6 +738,13 @@ def _paged_decode_rows(
     valid = positions.unsqueeze(0) < decode_lens.reshape(batch, 1)
     contexts = torch.where(valid, contexts, 0).reshape(-1, 1).contiguous()
     rows = batch * next_n
+    tables = block_table.repeat_interleave(next_n, dim=0)
+    if not need_request_ids:
+        if next_n == 1 and per_req_decode_lens is not None:
+            valid_rows = torch.arange(rows, device=device) < per_req_decode_lens.sum()
+            contexts = torch.where(valid_rows[:, None], contexts, 0)
+        return contexts, tables, None
+
     if indices is None and next_n == 1 and per_req_decode_lens is not None:
         # The non-varlen upstream flattening path replaces decode_lens by
         # ones, but retains original verify counts separately. Recover true
@@ -689,7 +766,6 @@ def _paged_decode_rows(
     # padding without colliding with any real request, even after flattening.
     dummy_ids = -1 - torch.arange(rows, device=device, dtype=torch.int32)
     request_ids = torch.where(valid.reshape(-1), request_ids, dummy_ids).contiguous()
-    tables = block_table.repeat_interleave(next_n, dim=0)
     return contexts, tables, request_ids
 
 

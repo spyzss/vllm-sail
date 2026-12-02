@@ -6,8 +6,8 @@ assertions* are valid for vllm-sail, but which mixes CPU-runnable logic with
 device / distributed / network nodes, or carries a handful of known-failing
 cases. The adaptation is data-driven and **never edits upstream source**:
 
-* node narrowing (``markers`` / ``keywords`` / ``deselect``) and ``env``
-  overrides are declared in ``REUSE_MANIFEST.toml`` and translated into pytest
+* node narrowing (``nodeids`` or ``markers`` / ``keywords`` / ``deselect``) and
+  ``env`` overrides are declared in ``REUSE_MANIFEST.toml`` and translated into pytest
   argv / environment by :class:`~tests.upstream_reuse._reuse_harness.UpstreamRunner`;
 * expected failures (``xfail``) are reconciled here: a declared-xfail node that
   fails is tolerated, any *other* failure is a real regression;
@@ -15,11 +15,9 @@ cases. The adaptation is data-driven and **never edits upstream source**:
   (e.g. a warm offline tokenizer cache) without deleting it, keeping the intent
   auditable.
 
-A fourth path is conditional on the runtime instead of declared in the manifest:
-``offline_hub_gap`` skips an entry that would have to resolve a checkpoint from
-the Hugging Face hub when this runtime has no route to it and no local copy,
-which is a hang rather than a failure otherwise. Unlike ``skip_reason`` it costs
-nothing when resources are available; strict CI fails on any such gap.
+Offline runners execute the selected tests in Hugging Face offline mode. A
+missing cached repository declared in ``hub_repos`` skips an optional local
+run and fails strict CI; model IDs in unselected tests are not checked.
 
 All of that reconciliation logic lives in this module, so following an upstream
 bump only the manifest data changes -- never the upstream files.
@@ -36,6 +34,7 @@ from tests.upstream_reuse._reuse_harness import (
     conftest_import_error,
     entries_for_mode,
     param_for_entry,
+    strict_result_error,
 )
 
 ADAPTED_ENTRIES = entries_for_mode("adapted")
@@ -89,7 +88,9 @@ def test_adapted_entries_justify_their_adaptation() -> None:
     """
     unjustified = []
     for entry in ADAPTED_ENTRIES:
-        narrows = bool(entry.markers or entry.keywords or entry.deselect)
+        narrows = bool(
+            entry.nodeids or entry.markers or entry.keywords or entry.deselect
+        )
         if not (
             narrows
             or entry.env
@@ -128,6 +129,10 @@ def test_reuse_adapted(entry: ReuseEntry, upstream_runner: UpstreamRunner) -> No
             "upstream's own conftest cannot be imported by this runtime, so no "
             f"upstream test was collected: {environment}"
         )
+    if entry.nodeids:
+        error = strict_result_error(entry, result)
+        assert error is None, f"{entry.id}: {error}"
+        return
 
     assert result.errors == 0, (
         f"adapted upstream {entry.path} failed to import/collect "

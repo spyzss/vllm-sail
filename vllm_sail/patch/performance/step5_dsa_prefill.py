@@ -31,7 +31,6 @@ _REASON = (
     "VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION explicitly enables chunked "
     "selection with attention batched at the end."
 )
-_AFFECTED = ">=0.32.0,<0.33.0"
 _REMOVE_WHEN = "Upstream prefill attention natively supports PPU BF16/E4M3 paged KV without staging."
 _installed = False
 _PROFILE_REASON = (
@@ -122,7 +121,7 @@ def _record_route(metadata, requested, paged, stage, reason=None, *, layout=None
 
 
 def _install_native_decode(adapter_module):
-    target = "vllm.models.step5.nvidia.ops.sparse_decode_attention"
+    target = "vllm.models.step5.common.ops.sparse_decode_attention"
     try:
         module = importlib.import_module(target)
     except ModuleNotFoundError as exc:
@@ -135,11 +134,11 @@ def _install_native_decode(adapter_module):
     # Also update consumer aliases already imported; later imports get the new
     # wrapper anyway.
     aliases = [(name, attr) for name, loaded in list(sys.modules.items())
-               if name.startswith("vllm.models.step5.nvidia") and loaded is not None
+               if (name == target or name.startswith("vllm.models.step5.nvidia.")) and loaded is not None
                for attr, value in list(vars(loaded).items()) if value is original]
     for name, attr in aliases:
         patch(name, attr, reason="Explicit native tries the new precompiled BF16 decode; unsupported inputs fall back before launch.",
-              affected_versions=_AFFECTED, remove_when=_REMOVE_WHEN)(replacement)
+              remove_when=_REMOVE_WHEN)(replacement)
 
 
 def install():
@@ -165,10 +164,10 @@ def install():
 
     @functools.wraps(original_prepare)
     def prepare(self, query_shape, dtype, device, block_size, positions,
-                region_count, scale, *, contiguous_query=True):
+                region_count, scale, *, contiguous_query=True, request_offsets=None, num_kv_groups=1):
         # Accept only the planner's one-shot decision; a fallback replan must not pick
         # native again.
-        if _NATIVE_PLAN.get() and not _REFERENCE.get():
+        if _NATIVE_PLAN.get() and not _REFERENCE.get() and request_offsets is None and num_kv_groups == 1:
             reason = modern.candidate_reason(query_shape, dtype, device, block_size,
                                              region_count, scale)
             if reason is None:
@@ -178,7 +177,8 @@ def install():
             modern.reject(reason)
         return original_prepare(self, query_shape, dtype, device, block_size,
                                 positions, region_count, scale,
-                                contiguous_query=contiguous_query)
+                                contiguous_query=contiguous_query, request_offsets=request_offsets,
+                                num_kv_groups=num_kv_groups)
 
     @functools.wraps(original_plan)
     def plan(self, attn_metadata, n, lengths, layout, positions=None):
@@ -302,12 +302,10 @@ def install():
     ):
         forward_entry = name.endswith("._forward_prefill")
         patch(module, name, reason=_REASON + (" " + _PROFILE_REASON if forward_entry else ""),
-              affected_versions=_AFFECTED,
               remove_when=_REMOVE_WHEN + (" " + _PROFILE_REMOVE if forward_entry else ""))(replacement)
     _install_native_decode(adapter_module)
     patch(_ATTENTION, "Step5DSAAttentionImpl._forward_decode",
-          reason=_PROFILE_REASON, affected_versions=_AFFECTED,
-          remove_when=_PROFILE_REMOVE)(_profile_forward(original_decode, "decode"))
+          reason=_PROFILE_REASON,           remove_when=_PROFILE_REMOVE)(_profile_forward(original_decode, "decode"))
     _installed = True
 
 

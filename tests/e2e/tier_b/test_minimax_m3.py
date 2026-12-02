@@ -38,6 +38,50 @@ def native_kernels():
     install()
 
 
+@pytest.mark.parametrize("force_fp32", [False, True])
+def test_bf16_router_load_and_fp32_logits(monkeypatch, force_fp32):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.models.minimax_m3.nvidia import model
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_sail import register_out_of_tree
+
+    register_out_of_tree()
+    if not current_platform.is_ppu():
+        pytest.skip("MiniMax BF16 router test requires a PPU")
+    for module in ("layers.linear", "parameter"):
+        prefix = f"vllm.model_executor.{module}.get_tensor_model_parallel"
+        monkeypatch.setattr(f"{prefix}_rank", lambda: 0)
+        monkeypatch.setattr(f"{prefix}_world_size", lambda: 1)
+    with set_current_vllm_config(VllmConfig()), set_default_torch_dtype(torch.bfloat16):
+        with torch.device("cuda"):
+            gate = model.GateLinear(
+                6144,
+                128,
+                bias=False,
+                params_dtype=torch.float32,
+                out_dtype=torch.float32,
+                force_fp32_compute=force_fp32,
+                prefix="mlp.gate",
+            )
+        weight = torch.zeros((128, 6144), dtype=torch.float32)
+        weight[:, 0] = 1 + 2**-10
+        weight[:, 1] = 1
+        gate.weight.weight_loader(gate.weight, weight)
+        assert gate.weight.dtype == (torch.float32 if force_fp32 else torch.bfloat16)
+        assert gate.allow_cublas_router_gemm is (not force_fp32)
+        hidden = torch.zeros((64, 6144), dtype=torch.bfloat16, device="cuda")
+        hidden[:, 0] = 1
+        hidden[:, 1] = 2**-10
+        logits, bias = gate(hidden)
+    assert logits.dtype == torch.float32 and bias is None
+    expected = 1 + (2 if force_fp32 else 1) * 2**-10
+    torch.testing.assert_close(
+        logits, torch.full_like(logits, expected), atol=0, rtol=0
+    )
+
+
 def make_cos_sin_cache(max_pos, rotary_dim, base, dtype, device):
     inv_freq = 1.0 / (
         base
@@ -59,6 +103,45 @@ def gemma_rmsnorm(x, weight, eps):
     out = xf * torch.rsqrt(var + eps)
     out = out * (1.0 + weight.float())
     return out.to(x.dtype)
+
+
+@pytest.mark.parametrize("num_tokens,num_kv_heads", [(1, 1), (7, 4), (129, 1)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_dspark_context_k_norm(num_tokens, num_kv_heads, strided):
+    from types import SimpleNamespace
+
+    from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkModel
+    from vllm.models.minimax_m3.nvidia.model import MiniMAXGemmaRMSNorm
+    from vllm.platforms import current_platform
+
+    from vllm_sail import register_out_of_tree
+
+    assert current_platform.is_ppu()
+    register_out_of_tree()
+    torch.manual_seed(42)
+    eps = 1e-6
+    # Exercise strided context rows as well as the upstream contiguous layout.
+    storage = torch.randn(
+        (2, num_tokens * (2 if strided else 1), num_kv_heads, HEAD_DIM),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    keys = storage[:, ::2] if strided else storage
+    before = keys.clone()
+    norms = [MiniMAXGemmaRMSNorm(HEAD_DIM, eps).to(keys) for _ in range(2)]
+    with torch.no_grad():
+        for norm in norms:
+            norm.weight.copy_(torch.randn_like(norm.weight) * 0.2)
+        model = SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=SimpleNamespace(k_norm=n)) for n in norms]
+        )
+        got = MiniMaxM3DSparkModel._normalize_context_k(model, keys)
+        expected = torch.stack(
+            [gemma_rmsnorm(k, n.weight, eps) for k, n in zip(keys, norms, strict=False)]
+        )
+    assert got.shape == keys.shape and got.dtype == keys.dtype
+    torch.testing.assert_close(keys, before, rtol=0, atol=0)
+    torch.testing.assert_close(got, expected, rtol=1e-2, atol=1e-2)
 
 
 def apply_rope_neox_partial(x, positions, cos_sin_cache, rotary_dim):

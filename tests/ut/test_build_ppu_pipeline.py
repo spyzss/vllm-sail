@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from tests.ut.test_ppu_wheel_manifest import make_donor, make_native_source, manifest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "build_ppu_wheels.sh"
@@ -204,7 +207,7 @@ def test_build_script_preserves_required_build_contract() -> None:
         "cargo --version",
         "--no-build-isolation --no-deps",
         'git -C "${VLLM_SRC}" fetch --tags',
-        "check_vllm_compatibility()",
+        "check_vllm_compatibility(strict=True)",
         "ppu_wheel_manifest.py",
         "VERBOSE=1",
         "build-manifest.txt",
@@ -416,32 +419,394 @@ def test_image_build_captures_the_pinned_image_stack_before_building():
     assert verify < text.index("status=succeeded")
 
 
-def test_ci_uses_separate_pinned_build_and_runtime_stacks():
+def test_ci_uses_workflow_configured_build_and_runtime_image():
     import yaml
 
-    build_image = (
+    from scripts.ci import ppu_ci_images
+
+    ops_build_image = (
         "download.t-head.cn/docker_release/pytorch@sha256:"
         "a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80"
     )
+    image = str(ppu_ci_images.load_ci_images()["runtime_image"])
+    for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+        assert image not in wf_path.read_text(), (
+            f"{wf_path.name} must read runtime_image from scripts/ci/ppu_ci_images.json"
+        )
     workflow = yaml.safe_load(WORKFLOW.read_text())
     inputs = yaml.safe_load((WORKFLOW.parent / "ppu-ops-tests.yaml").read_text())[True][
         "workflow_dispatch"
     ]["inputs"]
     assert not {"sdk_url", "torch_url"} & inputs.keys()
-    assert inputs["build_image"]["default"] == build_image
+    assert inputs["build_image"]["default"] == ops_build_image
     assert inputs["ops_image"]["required"] is True
     assert "default" not in inputs["ops_image"]
+    resolve_job = workflow["jobs"]["resolve-image"]
+    assert "if" not in resolve_job
+    assert resolve_job["outputs"] == {
+        "runtime_image": "${{ steps.images.outputs.runtime_image }}",
+        "allow_registry_credentials": (
+            "${{ steps.images.outputs.allow_registry_credentials }}"
+        ),
+    }
+    assert resolve_job["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert resolve_job["steps"][0]["with"]["persist-credentials"] is False
+    assert all(
+        step.get("if") == "github.event_name != 'pull_request'"
+        for step in resolve_job["steps"]
+    )
+    load_step = next(
+        step for step in resolve_job["steps"] if step.get("id") == "images"
+    )
+    assert load_step["env"] == {"BUILD_IMAGE_OVERRIDE": "${{ inputs.build_image }}"}
+    assert '--build-image-override "$BUILD_IMAGE_OVERRIDE"' in load_step["run"]
     build = workflow["jobs"]["build"]
-    assert build_image in build["container"]["image"]
-    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build["container"]["image"]
+    assert build["needs"] == "resolve-image"
+    resolved_ref = "needs.resolve-image.outputs.runtime_image"
+    creds_ref = "needs.resolve-image.outputs.allow_registry_credentials == 'true'"
+    build_image = build["container"]["image"]
+    assert "inputs.build_image ||" in build_image
+    assert (
+        f"(github.event_name == 'pull_request' && '{ops_build_image}')" in build_image
+    )
+    assert f"|| {resolved_ref}" in build_image
+    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build_image
+    for field, secret in (
+        ("username", "ci_registry_username"),
+        ("password", "ci_registry_token"),
+    ):
+        credentials = build["container"]["credentials"][field]
+        assert "github.repository == 'vllm-project/vllm-sail'" in credentials
+        assert (
+            "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')"
+            in credentials
+        )
+        assert creds_ref in credentials
+        assert (
+            f"(inputs.build_image == '' || ({resolved_ref} != '' && inputs.build_image == {resolved_ref}))"
+            in credentials
+        )
+        assert f"&& secrets.{secret} || ''" in credentials
+    assert "ci_registry_" not in str(build["env"])
+    assert "ci_registry_" not in str(build["steps"])
+    build_step = next(
+        step for step in build["steps"] if step["name"] == "Build or repackage wheels"
+    )
+    assert build_step["env"]["RUSTUP_DIST_SERVER"] == "https://static.rust-lang.org"
+    assert (
+        build_step["env"]["RUSTUP_UPDATE_ROOT"] == "https://static.rust-lang.org/rustup"
+    )
+    trusted_callers = {
+        "ppu-pr-ci.yaml": "ppu",
+        "ppu-accuracy-nightly.yaml": "build",
+        "ppu-pr-nightly.yaml": "build",
+        "ppu-recipe-fast-sanity.yaml": "build",
+        "nightly-wheels.yaml": "build",
+        "perf-regression.yaml": "build",
+    }
+    for name, job_name in trusted_callers.items():
+        jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
+        assert jobs[job_name]["secrets"] == {
+            "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
+            "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
+        }
+    trusted_checkout_workflows = {
+        "_ppu-recipe-model-sanity.yaml",
+        "ppu-accuracy-nightly.yaml",
+        "ppu-build-and-test.yaml",
+    }
+    leaf_script_workflows = {
+        "_ppu-accuracy-tests.yaml",
+        "_ppu-kernel-perf.yaml",
+        "_ppu-model-tests.yaml",
+        "_ppu-pin-ut.yaml",
+        "_ppu-recipe-fast-sanity.yaml",
+        "_ppu-upstream-reuse.yaml",
+    }
+    leaf_scripts = set()
+    for name in sorted(trusted_checkout_workflows | leaf_script_workflows):
+        runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
+        job_with_image, set_image = next(
+            (job, step)
+            for job in runtime_workflow["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("name") == "Set the CI runtime image"
+        )
+        assert set_image["if"] == "github.event_name != 'pull_request'"
+        if name in trusted_checkout_workflows:
+            trusted_checkout = next(
+                step
+                for step in job_with_image["steps"]
+                if step.get("name") == "Check out trusted CI scripts"
+            )
+            assert "if" not in trusted_checkout
+            assert "TRUSTED_DIR" in set_image["env"]
+            assert (
+                'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"'
+                in set_image["run"]
+            )
+        else:
+            assert set_image["uses"] == "actions/github-script@v7"
+            assert set_image["with"]["retries"] == 3
+            script_body = set_image["with"]["script"]
+            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
+            assert "ref: context.sha" in script_body
+            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
+            leaf_scripts.add(script_body)
+    assert len(leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
-    for job in ("pin-unit-tests", "model-tests"):
+    assert pipeline["jobs"]["build"]["secrets"] == {
+        "ci_registry_username": "${{ secrets.ci_registry_username }}",
+        "ci_registry_token": "${{ secrets.ci_registry_token }}",
+    }
+    preview = yaml.safe_load((WORKFLOW.parent / "kernel-perf-label.yaml").read_text())
+    build_job = next(
+        job
+        for job in preview["jobs"].values()
+        if job.get("uses") == "./.github/workflows/_ppu-build.yaml"
+    )
+    assert "secrets" not in build_job
+    for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
         assert "image" not in pipeline["jobs"][job]["with"]
-    for name in ("_ppu-pin-ut.yaml", "_ppu-model-tests.yaml", "ppu-debug.yaml"):
+    for name in (
+        "_ppu-pin-ut.yaml",
+        "_ppu-model-tests.yaml",
+        "_ppu-recipe-fast-sanity.yaml",
+        "ppu-debug.yaml",
+    ):
         triggers = yaml.safe_load((WORKFLOW.parent / name).read_text())[True]
         for trigger in triggers.values():
             assert "image" not in trigger["inputs"]
+
+
+def test_ppu_ci_images_cli_and_js_parity(tmp_path):
+    import base64
+    import json
+    import shutil
+
+    import yaml
+
+    from scripts.ci import ppu_ci_images
+
+    checked_in = ppu_ci_images.load_ci_images()
+    assert checked_in["schema"] == 1
+    checked_in_ref = str(checked_in["runtime_image"])
+    matching_files = [
+        path.relative_to(ROOT).as_posix()
+        for path in (
+            *sorted((ROOT / ".github").rglob("*")),
+            *sorted((ROOT / "scripts").rglob("*")),
+            *sorted((ROOT / "tests" / "ut").rglob("*.py")),
+        )
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and checked_in_ref in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert matching_files == ["scripts/ci/ppu_ci_images.json"]
+
+    out_file = tmp_path / "github_output"
+    env_file = tmp_path / "github_env"
+    rc = ppu_ci_images.main(
+        [
+            "--github-output",
+            str(out_file),
+            "--build-image-override",
+            "",
+            "--github-env",
+            str(env_file),
+        ]
+    )
+    assert rc == 0
+    assert out_file.read_text() == (
+        f"runtime_image={checked_in_ref}\nallow_registry_credentials=true\n"
+    )
+    assert env_file.read_text() == f"PPU_CI_RUNTIME_IMAGE={checked_in_ref}\n"
+
+    exact_out = tmp_path / "github_output_exact"
+    assert (
+        ppu_ci_images.main(
+            [
+                "--github-output",
+                str(exact_out),
+                "--build-image-override",
+                checked_in_ref,
+            ]
+        )
+        == 0
+    )
+    assert "allow_registry_credentials=true\n" in exact_out.read_text()
+
+    case_test_repo = "registry.example/team/vllm"
+    case_test_config = tmp_path / "case_sensitive_image.json"
+    case_test_config.write_text(
+        json.dumps({"schema": 1, "runtime_image": f"{case_test_repo}:release"}),
+        encoding="utf-8",
+    )
+    mismatch_out = tmp_path / "github_output_case_mismatch"
+    assert (
+        ppu_ci_images.main(
+            [
+                "--config",
+                str(case_test_config),
+                "--github-output",
+                str(mismatch_out),
+                "--build-image-override",
+                f"{case_test_repo}:Release",
+            ]
+        )
+        == 0
+    )
+    assert "allow_registry_credentials=false\n" in mismatch_out.read_text()
+
+    valid_refs = [
+        checked_in_ref,
+        "registry.internal:5000/team/vllm-nightly:main_20261201",
+        "registry:5000/team/vllm-nightly:main_20261201",
+        "localhost/team/vllm:dev_1",
+        "download.t-head.cn/docker_test/vllm@sha256:" + "a" * 64,
+    ]
+    for ref in valid_refs:
+        assert ppu_ci_images.validate_runtime_image(ref) == ref
+
+    long_repo = "download.t-head.cn/" + ("a" * 245)
+    assert len(long_repo) > 255
+    invalid_payloads = [
+        {"schema": 2, "runtime_image": valid_refs[0]},
+        {"schema": True, "runtime_image": valid_refs[0]},
+        {"schema": 1, "runtime_image": valid_refs[0], "extra": "nope"},
+        {"schema": 1, "runtime_image": ""},
+        {"schema": 1, "runtime_image": "download.t-head.cn/docker_test/vllm"},
+        {"schema": 1, "runtime_image": "download.t-head.cn/docker_test/vllm:bad:tag"},
+        {"schema": 1, "runtime_image": "download/docker_test/vllm:v1"},
+        {
+            "schema": 1,
+            "runtime_image": "download/docker_test/vllm@sha256:" + "a" * 64,
+        },
+        {"schema": 1, "runtime_image": f"{long_repo}:v1"},
+        {"schema": 1, "runtime_image": f"{long_repo}@sha256:" + "a" * 64},
+        {"schema": 1, "runtime_image": "download.t-head.cn:0/docker_test/vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn:70000/docker_test/vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn/../vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn//vllm:v1"},
+        {"schema": 1, "runtime_image": "UpperCase.example/vllm:v1"},
+        {"schema": 1, "runtime_image": "vllm:v1"},
+        {"schema": 1, "runtime_image": "download.t-head.cn/vllm@sha256:short"},
+        {
+            "schema": 1,
+            "runtime_image": "download.t-head.cn/vllm:tag@sha256:" + "a" * 64,
+        },
+        {"schema": 1, "runtime_image": "download.t-head.cn/vllm:v1\nINJECT=1"},
+    ]
+    for idx, bad in enumerate(invalid_payloads):
+        cfg = tmp_path / f"bad-{idx}.json"
+        cfg.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ppu_ci_images.load_ci_images(cfg)
+
+    node = shutil.which("node")
+    if node is not None:
+        leaf_wf = yaml.safe_load((WORKFLOW.parent / "_ppu-pin-ut.yaml").read_text())
+        js_body = next(
+            step["with"]["script"]
+            for step in leaf_wf["jobs"]["pin-unit-tests"]["steps"]
+            if step.get("name") == "Set the CI runtime image"
+        )
+        harness = tmp_path / "run_step.mjs"
+        harness.write_text(
+            "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
+            "const sha = process.env.CTX_SHA;\n"
+            "let exported = null;\n"
+            "const context = { sha, repo: { owner: 'vllm-project', repo: 'vllm-sail' } };\n"
+            "const github = { rest: { repos: { getContent: async (args) => {\n"
+            "  if (args.ref !== sha || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
+            "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
+            "} } } };\n"
+            "const core = { exportVariable: (k, v) => { exported = `${k}=${v}`; } };\n"
+            f"await (async () => {{\n{js_body}\n}})();\n"
+            "console.log(exported);\n",
+            encoding="utf-8",
+        )
+        for ref in valid_refs:
+            payload = json.dumps({"schema": 1, "runtime_image": ref}).encode("utf-8")
+            proc = subprocess.run(
+                [node, str(harness)],
+                env={
+                    **os.environ,
+                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                    "CTX_SHA": "f" * 40,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}"
+
+        for bad in invalid_payloads:
+            payload = json.dumps(bad).encode("utf-8")
+            proc = subprocess.run(
+                [node, str(harness)],
+                env={
+                    **os.environ,
+                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                    "CTX_SHA": "f" * 40,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0
+        bad_sha_proc = subprocess.run(
+            [node, str(harness)],
+            env={
+                **os.environ,
+                "PAYLOAD_B64": base64.b64encode(
+                    json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode()
+                ).decode("ascii"),
+                "CTX_SHA": "refs/heads/main",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_sha_proc.returncode != 0
+
+
+def test_ppu_ci_images_python36_host_compat():
+    import ast
+
+    script_path = ROOT / "scripts/ci/ppu_ci_images.py"
+    source = script_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(script_path), feature_version=(3, 6))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            assert all(alias.name != "annotations" for alias in node.names)
+
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            annotations = [
+                arg.annotation
+                for arg in [
+                    *getattr(node.args, "posonlyargs", []),
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                if arg.annotation is not None
+            ]
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                annotations.append(node.args.vararg.annotation)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                annotations.append(node.args.kwarg.annotation)
+            if node.returns is not None:
+                annotations.append(node.returns)
+
+            for ann in annotations:
+                for sub in ast.walk(ann):
+                    assert not isinstance(sub, ast.Subscript)
+                    assert not (
+                        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                    )
 
 
 def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
@@ -971,15 +1336,34 @@ def test_runtime_scripts_capture_same_image_stack_before_installing_wheels(scrip
     assert "--constraints" in text[capture:install]
 
 
-@pytest.mark.parametrize("script", ["ppu_e2e_smoke.sh", "ppu_upstream_reuse.sh"])
-def test_runtime_lanes_upgrade_transformers_before_verifying_image_stack(
-    script, tmp_path
+@pytest.mark.parametrize(
+    ("script", "package", "extra"),
+    [
+        ("ppu_e2e_smoke.sh", "transformers", ""),
+        ("ppu_upstream_reuse.sh", "transformers", ""),
+        ("ppu_pin_ut.sh", "nvtx", "profiling"),
+    ],
+)
+@pytest.mark.parametrize("preinstalled", [True, False])
+def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
+    script, package, extra, preinstalled, tmp_path
 ):
-    from packaging.requirements import Requirement
-
     text = (ROOT / "scripts/ci" / script).read_text()
     start = text.index("python -m pip install")
     end = text.index("\n\n", text.index('ppu_image_stack.py" verify', start))
+    dist_info = tmp_path / "vllm_sail-0.0.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(
+        "Name: vllm-sail\n"
+        "Version: 0.0.0\n"
+        "Provides-Extra: profiling\n"
+        "Requires-Dist: transformers==5.19.0\n"
+        'Requires-Dist: transformers>=5.18.0; python_version >= "3.10"\n'
+        'Requires-Dist: transformers==5.20.0; python_version < "3.10"\n'
+        'Requires-Dist: nvtx>=0.2.17; extra == "profiling"\n'
+        'Requires-Dist: nvtx==9.0.0; extra == "dev"\n'
+        "Requires-Dist: unrelated>=1\n"
+    )
     calls = tmp_path / "calls.jsonl"
     python = tmp_path / "python"
     python.write_text(
@@ -987,66 +1371,341 @@ def test_runtime_lanes_upgrade_transformers_before_verifying_image_stack(
         "import json, os, sys\n"
         "with open(os.environ['CALLS'], 'a') as log:\n"
         "    log.write(json.dumps([sys.argv[1:], os.environ.get('PIP_CONSTRAINT')]) + '\\n')\n"
+        "if sys.argv[1] == '-':\n"
+        "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+        "if '--dry-run' in sys.argv and os.environ['PREINSTALLED'] == '0':\n"
+        "    sys.exit(1)\n"
     )
     python.chmod(0o755)
     subprocess.run(
         [
             "bash",
             "-euc",
+            'source "${ROOT_DIR}/scripts/ci/ppu_ci_deps.sh"\n'
             "vllm_wheels=(/wheels/vllm.whl)\n"
             "sail_wheels=(/wheels/vllm_sail.whl)\n" + text[start:end],
         ],
         env={
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "PYTHONPATH": str(tmp_path),
             "ROOT_DIR": str(ROOT),
             "WHEELS_DIR": str(tmp_path),
             "REUSE_RESULTS_DIR": str(tmp_path),
+            "UT_RESULTS_DIR": str(tmp_path),
             "PIP_CONSTRAINT": str(tmp_path / "image-constraints.txt"),
             "CALLS": str(calls),
+            "PREINSTALLED": str(int(preinstalled)),
             "BASH_ENV": "/dev/null",
         },
+        cwd=tmp_path,
         check=True,
     )
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     assert recorded[-1][0][1] == "verify"
+    metadata_index = next(
+        i for i, (args, _) in enumerate(recorded) if args == ["-", package, extra]
+    )
+    installed_wheels = recorded[:metadata_index]
+    assert installed_wheels
+    assert all("--force-reinstall" in args for args, _ in installed_wheels)
 
-    def requirements(path):
-        for line in path.read_text().splitlines():
-            line = line.split("#", 1)[0].strip()
-            if line:
-                yield Requirement(line)
+    extra_args = {
+        "ppu_upstream_reuse.sh": [
+            "--no-cache-dir",
+            "pytest==9.1.0",
+            "tblib==3.1.0",
+            "numba>=0.65",
+        ],
+        "ppu_pin_ut.sh": ["-r", str(ROOT / "requirements/dev.txt")],
+    }.get(script, [])
+    selected = {
+        "transformers": ["transformers==5.19.0", "transformers>=5.18.0"],
+        "nvtx": ["nvtx>=0.2.17"],
+    }[package]
+    pip = ["-m", "pip", "install"]
+    expected = [[*pip, "--dry-run", "--no-index", *extra_args, *selected]]
+    if not preinstalled:
+        expected.append([*pip, *extra_args, *selected])
+    constraint = str(tmp_path / "image-constraints.txt")
+    assert recorded[metadata_index + 1 : -1] == [
+        [args, constraint] for args in expected
+    ]
 
-    installed = []
-    for args, constraint in recorded[:-1]:
-        if args[:3] != ["-m", "pip", "install"]:
+
+@pytest.mark.parametrize(
+    ("spec", "error"),
+    [
+        ("nvtx", "Missing active transformers requirement"),
+        (
+            "transformers @ https://example.invalid/transformers.whl",
+            "Expected an index requirement for transformers",
+        ),
+    ],
+)
+def test_runtime_wheel_dependency_rejects_invalid_inputs_before_pip(
+    spec, error, tmp_path
+):
+    metadata = tmp_path / "vllm_sail-0.0.0.dist-info" / "METADATA"
+    metadata.parent.mkdir()
+    metadata.write_text(f"Name: vllm-sail\nVersion: 0.0.0\nRequires-Dist: {spec}\n")
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$CI_DEPS"\n'
+            'python() { "$TEST_PYTHON" "$@"; }\n'
+            'ppu_ci_install_if_missing() { echo "unexpected pip invocation"; }\n'
+            "ppu_ci_install_wheel_dependency transformers ''",
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": str(tmp_path),
+            "BASH_ENV": "/dev/null",
+            "CI_DEPS": str(ROOT / "scripts/ci/ppu_ci_deps.sh"),
+            "TEST_PYTHON": sys.executable,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.parametrize(
+    ("first_failure", "selected"),
+    [
+        (None, 1),
+        ("manifest", 2),
+        ("wheel_hash", 2),
+        ("extension_hash", 2),
+        ("pin", 2),
+        ("sail_commit", 2),
+        ("fingerprint", 2),
+        ("missing_sidecar", 2),
+        ("invalid_sidecar", 2),
+        ("extract", 2),
+        ("copy", 2),
+        ("third", 3),
+        ("all", None),
+        ("legacy", 1),
+        ("vllm_only", None),
+        ("vllm_fingerprint", None),
+        ("vllm_wheel_hash", None),
+        ("tagged_vllm_only", None),
+        ("tagged_image_changed", None),
+        ("tagged_image_unverified", None),
+    ],
+)
+def test_native_repack_selects_first_verified_donor(
+    tmp_path: Path, first_failure: str | None, selected: int | None
+) -> None:
+    source = make_native_source(tmp_path / "source")
+    helper_path = "scripts/ci/ppu_wheel_manifest.py"
+    shutil.copyfile(ROOT / helper_path, source / helper_path)
+    arch = "ppu_15;ppu_10"
+    fingerprint = manifest.native_fingerprint(
+        source, pytorch_sail_arch=arch, vllm_sail_hg_flags="-O3"
+    )
+    pin, sail_commit = "1" * 40, "2" * 40
+    tagged = first_failure in {
+        "tagged_vllm_only",
+        "tagged_image_changed",
+        "tagged_image_unverified",
+    }
+    upstream_only = tagged or first_failure in {
+        "vllm_only",
+        "vllm_fingerprint",
+        "vllm_wheel_hash",
+    }
+    image = f"sdk@sha256:{'a' * 64}" if upstream_only else ""
+    image_id = ""
+    if tagged:
+        image = f"docker-image-id:sha256:{'a' * 64}"
+        if first_failure != "tagged_image_unverified":
+            digest = "b" if first_failure == "tagged_image_changed" else "a"
+            image_id = f"sha256:{digest * 64}"
+        else:
+            fingerprint = manifest.native_fingerprint(
+                source,
+                build_image="sdk:ci",
+                pytorch_sail_arch=arch,
+                vllm_sail_hg_flags="-O3",
+            )
+    donor_root = tmp_path / "native-reuse"
+    for slot in ("1", "2", "3", "upstream"):
+        if slot == "upstream" and not upstream_only:
             continue
-        assert constraint == str(tmp_path / "image-constraints.txt")
-        for index, arg in enumerate(args[:-1]):
-            if arg == "-r":
-                installed.extend(requirements(Path(args[index + 1])))
-    transformers = [req for req in installed if req.name == "transformers"]
-    assert len(transformers) == 1, "runtime must upgrade the image's transformers"
-    assert "5.16.1" in transformers[0].specifier
-    assert "5.15.0" not in transformers[0].specifier
-    assert "5.20.0" not in transformers[0].specifier
-    for filename in ("dev.txt", "ppu.txt"):
-        expected = next(
-            req
-            for req in requirements(ROOT / "requirements" / filename)
-            if req.name == "transformers"
+        donor = donor_root / slot
+        data = make_donor(
+            donor,
+            vllm_commit=pin,
+            sail_commit=sail_commit,
+            fingerprint=(
+                manifest.native_fingerprint(
+                    source,
+                    build_image=image,
+                    pytorch_sail_arch=arch,
+                    vllm_sail_hg_flags="-O3",
+                )
+                if slot == "upstream"
+                else fingerprint
+            ),
         )
-        assert transformers[0].specifier == expected.specifier
+        failure = first_failure if slot == "1" else None
+        if first_failure == "all":
+            failure = "sail_commit"
+        elif first_failure == "third" and slot in {"1", "2"}:
+            failure = "pin"
+        if failure not in {"missing_sidecar", "legacy"}:
+            expected = "invalid" if failure == "invalid_sidecar" else sail_commit
+            donor.with_suffix(".source").write_text(expected + "\n")
 
+        if failure == "wheel_hash":
+            wheel = donor / data["wheels"]["vllm"]["file"]
+            wheel.write_bytes(wheel.read_bytes() + b"changed")
+        elif failure == "extension_hash":
+            data["native_reuse"]["extensions"]["_C"]["sha256"] = "0" * 64
+        elif failure == "pin":
+            data["commits"]["vllm"] = "0" * 40
+        elif failure == "sail_commit":
+            data["commits"]["vllm-sail"] = "0" * 40
+        elif failure == "fingerprint":
+            data["native_reuse"]["fingerprint"] = "0" * 64
+        if slot == "upstream":
+            data["vllm_build_fingerprint"] = manifest.vllm_build_fingerprint(
+                source, commit=pin, image=image
+            )
+            if first_failure == "vllm_fingerprint":
+                data["vllm_build_fingerprint"] = "0" * 64
+            elif first_failure == "vllm_wheel_hash":
+                wheel = donor / data["wheels"]["vllm"]["file"]
+                wheel.write_bytes(wheel.read_bytes() + b"changed")
+        (donor / manifest.MANIFEST).write_text(
+            "{" if failure == "manifest" else json.dumps(data)
+        )
 
-def test_native_repack_is_verified_and_falls_back_to_full_build() -> None:
-    text = SCRIPT.read_text()
-    fingerprint = text.index('ppu_wheel_manifest.py" \\\n        fingerprint')
-    verify = text.index('ppu_wheel_manifest.py" verify')
-    extract = text.index('ppu_wheel_manifest.py" extract-native')
-    prebuilt = text.index('export VLLM_SAIL_PREBUILT_EXT_DIR="${PREBUILT_EXT_DIR}"')
-    package = text.index("python setup.py bdist_wheel")
-    assert verify < fingerprint < extract < prebuilt < package
-    assert "if ((NATIVE_REUSE == 0)); then" in text
-    assert 'git init "${VLLM_SRC}"' in text
-    assert "Native reuse unavailable or invalid; compiling" in text
-    assert "|| return 1" in text
+    # Inject failures after partial writes while exercising the real CLI and shell.
+    injector = tmp_path / "fail_donor.py"
+    injector.write_text(
+        """
+import os
+import runpy
+import sys
+
+main = runpy.run_path(sys.argv.pop(1))["main"]
+namespace = main.__globals__
+
+def fail_extract(wheel, output):
+    (output / "partial.so").write_bytes(b"partial")
+    raise OSError("injected extraction failure")
+
+def fail_copy(wheel, destination):
+    destination.write_bytes(b"partial")
+    raise OSError("injected copy failure")
+
+if os.environ["TEST_FAILURE"] == "extract":
+    namespace["_extract_native"] = fail_extract
+else:
+    namespace["shutil"].copyfile = fail_copy
+main()
+"""
+    )
+    headers = """
+python() {
+    if [[ "$3" == "$TEST_FIRST_DONOR" && "$TEST_FAILURE" =~ ^(extract|copy)$ ]]; then
+        "$TEST_PYTHON" "$TEST_INJECTOR" "$@"
+    else
+        "$TEST_PYTHON" "$@"
+    fi
+}
+git() {
+    [[ "$1" == init ]]
+    printf 'entered cold build\n'
+}
+"""
+    script = SCRIPT.read_text()
+    start = script.index('VLLM_SRC="${WORK_DIR}/vllm"')
+    cold_init = '    git init "${VLLM_SRC}"'
+    end = script.index(cold_init, start) + len(cold_init)
+    work = tmp_path / "work"
+    wheels = tmp_path / "wheels"
+    work.mkdir()
+    wheels.mkdir()
+    build_manifest = tmp_path / "build-manifest.txt"
+    build_manifest.touch()
+    result = subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-u",
+            "-o",
+            "pipefail",
+            "-c",
+            headers + script[start:end] + "\nfi\n",
+        ],
+        env={
+            **os.environ,
+            "ROOT_DIR": str(source),
+            "WORK_DIR": str(work),
+            "VLLM_WHEEL_DIR": str(wheels),
+            "VLLM_REF": pin,
+            "PYTORCH_SAIL_ARCH": arch,
+            "VLLM_SAIL_NATIVE_REUSE_DIR": str(donor_root / "1"),
+            "VLLM_SAIL_NATIVE_REUSE_ROOT": (
+                "" if first_failure == "legacy" else str(donor_root)
+            ),
+            "VLLM_SAIL_BUILD_IMAGE": "sdk:ci" if tagged else image,
+            "VLLM_SAIL_BUILD_IMAGE_ID": image_id,
+            "VLLM_REPOSITORY": "https://github.com/vllm-project/vllm.git",
+            "PREPARED_ENV": "0",
+            "CMAKE_BUILD_TYPE": "Release",
+            "CMAKE_HGCC_DIR": "",
+            "VLLM_SAIL_HG_FLAGS": "-O3",
+            "VLLM_SAIL_HG_STD": "20",
+            "MANIFEST": str(build_manifest),
+            "TEST_PYTHON": sys.executable,
+            "TEST_FIRST_DONOR": str(donor_root / "1"),
+            "TEST_FAILURE": first_failure or "",
+            "TEST_INJECTOR": str(injector),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    attempted = [
+        line.rsplit("/", 1)[-1]
+        for line in result.stdout.splitlines()
+        if line.startswith("Verifying native reuse donor: ")
+    ]
+    expected_order = list(range(1, (selected or 3) + 1))
+    if first_failure in {"missing_sidecar", "invalid_sidecar"}:
+        expected_order.remove(1)
+    elif first_failure == "tagged_image_unverified":
+        expected_order = []
+    assert attempted == [str(slot) for slot in expected_order]
+    if first_failure in {"vllm_only", "tagged_vllm_only"}:
+        assert "entered cold build" not in result.stdout
+        assert "reuse_mode=vllm-only\n" in build_manifest.read_text()
+        (wheel,) = wheels.iterdir()
+        donor_wheel = next((donor_root / "upstream").rglob("vllm-*.whl"))
+        assert wheel.read_bytes() == donor_wheel.read_bytes()
+        assert not list(work.iterdir())
+    elif selected is None:
+        assert "entered cold build" in result.stdout
+        assert "reuse_source=" not in build_manifest.read_text()
+        assert not list(wheels.iterdir())
+        assert not list(work.iterdir())
+    else:
+        assert "entered cold build" not in result.stdout
+        assert (
+            f"reuse_source={donor_root / str(selected)}\n" in build_manifest.read_text()
+        )
+        assert [wheel.name for wheel in wheels.iterdir()] == [
+            next((donor_root / str(selected)).rglob("vllm-*.whl")).name
+        ]
+        (extensions,) = work.iterdir()
+        assert {path.name for path in extensions.iterdir()} == {
+            f"{module}.abi3.so" for module in manifest.NATIVE_MODULES
+        }

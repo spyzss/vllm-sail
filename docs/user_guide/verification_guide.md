@@ -105,13 +105,59 @@ issue and fails the job. Installation failure stops before that report step.
 This scheduled check does not replace PR checks, and none of these public CPU
 jobs runs PPU inference or `tests/e2e`.
 
+### Recipe sanity results
+
+The PR recipe job runs every model policy with a `fast_sanity` tier by default.
+PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
+through the manual PPU debug workflow.
+The registered accuracy nightly runs `model_sanity` (including GSM8K and
+micro-E2E). When recipes are enabled, scheduled Nightly skips the legacy
+accuracy cases covered by recipes. Other cases still run on the legacy lane.
+With recipes disabled, the full legacy matrix runs; manual legacy case
+selection is unchanged.
+Each replacement is declared in the model policy's `replaces_legacy_cases`
+list and requires a matching legacy accuracy case and a `model_sanity` tier.
+See [PPU Recipe CI Matrix](../../tests/ppu/README.md) for the generated table
+of active PR `fast_sanity`, Nightly `model_sanity`, and remaining legacy
+Nightly configurations.
+
+The runner administrator must
+set `PPU_CI_PRIVATE_RESULTS_ROOT` in the runner service environment on every
+eligible runner to retain private results after the runtime container exits.
+Provision a persistent root outside the job workspace and temporary storage with
+mode `0700` or `0755`. The `vllm-sail` subdirectory must be `0700` and writable
+by the runner service identity. Pre-create it if the runner cannot write to the
+root. Mode `0755` allows others to list the root, not to enter the private
+subdirectory. Retained directories and files use modes `0700` and `0600`.
+Set an operator-managed cleanup policy based on the baseline comparison window
+and available space; remove expired run attempts and abandoned staging directories
+only when no writer is active.
+
+The console, job summary, and downloadable summary report the recipe outcome,
+retention status (`retained`, `not_configured`, or `failed`), and an allowlisted
+recipe failure reason. For example, `server_readiness_timeout` means the server
+did not become ready; `gsm8k_gate_failed` means evaluation produced a result
+that did not satisfy the golden gate. Unclassified failures report `unknown`.
+The nightly job summary and downloadable
+artifact also report aggregate GSM8K accuracy, sample counts, golden score,
+gate bounds and verdict, micro-E2E verdict, and baseline completeness. They
+never include raw results, per-question scores, provenance, or logs. Metrics
+that were not produced are reported as unavailable. An unset or empty variable
+warns in either tier without changing the recipe verdict; no private baseline
+is retained for that run. A configured copy failure still fails either job.
+Private retention includes the launcher, container and model-server logs that
+were produced, even when a failed recipe did not write a result summary.
+`retained` confirms a private copy, not a complete or comparable GSM8K baseline.
+
 ### Upstream test reuse
 
 Upstream reuse runs on a single M890 card in the authorized PPU pipeline, not
-automatically on PRs or a nightly schedule. It uses the runner-configured Docker
-runtime and the validated CI wheels with the SAIL plugin enabled, preserves the
-image's torch/torchvision stack and installs only the dedicated
-`requirements/upstream-reuse.txt` tooling. `requirements/dev.txt` stays unchanged.
+automatically on PRs or a nightly schedule. Trusted CI selects its Docker
+runtime in the workflow. PR Preview uses the runner's existing runtime.
+Upstream reuse enables the SAIL plugin with the validated CI wheels and
+preserves the image's torch/torchvision stack. It reuses the image's pytest,
+tblib, Numba and Transformers when they satisfy the test environment. Older
+images get any missing packages installed under the image constraints.
 
 The container reads `HF_HOME=/nas_aisw/datasets/hf_cache` in offline mode. The
 cache and `/nas_aisw/datasets/checkpoints/LLM` are mounted read-only at their host
@@ -138,8 +184,11 @@ actually pass at least one upstream case. Missing dependencies, import errors,
 empty runs and undeclared skips fail CI. Parked entries do not count as coverage.
 Reviewed skips identify the node, reason and maximum count; an all-skipped entry
 still fails. Reports retain per-entry JUnit XML, logs and execution counts.
-Pooling reuse excludes the Snowflake embedding-dimension case and requires the
-remaining 40 pooling cases; it does not qualify Snowflake model support.
+On offline runners, only Hugging Face repositories explicitly declared for the
+selected tests are checked before pytest. Pooling reuse excludes the two
+embedding-dimension cases that require Hugging Face model configuration. The
+39 remaining cases run offline without Hub cache dependencies and are required
+by the gate. This does not qualify either embedding model's support.
 
 The PPU pipeline consumes validated wheels for single-card M890 reuse, records
 source/wheel/upstream identities and verifies installed-package imports and the
@@ -327,8 +376,9 @@ finish reason. Truncation at the output limit fails; the default budget is
 4096 output tokens per request (`--max-tokens` overrides it). DP16 uses a
 16-request burst after the first request; this does not establish per-rank
 routing. Requests use seed 0. Most presets use temperature 0; Qwen3.5-35B uses
-temperature 1.0, matching its checkpoint's sampled-generation default and
-[official model guidance](https://huggingface.co/Qwen/Qwen3.5-35B-A3B).
+temperature 1.0 (matching its checkpoint's sampled-generation default and
+[official model guidance](https://huggingface.co/Qwen/Qwen3.5-35B-A3B)) and
+Qwen3.5-397B uses temperature 0.6.
 Responses with reasoning but empty content fail. The runner records exact commands,
 package paths and versions, device capabilities, startup logs, requests,
 responses and JSON results. It terminates its own server process group after

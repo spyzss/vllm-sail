@@ -2,6 +2,7 @@
 """Execute the delegating indexer build wrapper and its builder-aware helpers."""
 
 from types import SimpleNamespace as NS
+from typing import NamedTuple
 from unittest.mock import ANY
 
 import pytest
@@ -9,6 +10,11 @@ import pytest
 from tests.support.source import definition, function
 
 PATCH = "vllm_sail/patch/enhancement/attention/mla_indexer.py"
+
+
+class DecodeSchedule(NamedTuple):
+    schedule_metadata: object
+    indices: object | None = None
 
 
 class Span:
@@ -21,6 +27,9 @@ class Span:
 
     def contiguous(self):
         return self
+
+    def is_contiguous(self):
+        return True
 
     @staticmethod
     def dim():
@@ -92,6 +101,172 @@ def test_wrapper_pops_the_builder_when_upstream_raises(modules):
 
     assert namespace["_current_builder"] == []
     assert builder._sail_decode_request_ids is None
+
+
+@pytest.mark.parametrize("use_flattening", [False, True])
+def test_int8_builder_marks_only_graph_stable_flattened_schedules(
+    modules, use_flattening
+):
+    builder = NS(use_flattening=use_flattening)
+    namespace, calls, _ = _paged_namespace(modules, ppu=True)
+    paged = function(PATCH, "_ppu_paged_metadata", namespace)
+    geometry = (1, 64, 128, "int8")
+    namespace["_upstream_build"] = lambda *args: NS(
+        decode=DecodeSchedule(schedule_metadata=paged(Span(), 64, 7, geometry))
+    )
+    step = function(PATCH, "_build_wrapper", namespace)(builder, 0, None)
+
+    assert len(calls) == 1
+    assert getattr(step, "_sail_paged_schedule_key", None) == (
+        (64, 7, geometry, False) if use_flattening else None
+    )
+
+
+@pytest.mark.parametrize(
+    "page_size,num_sms,padding",
+    [(64, 7, False), (32, 7, False), (64, 8, False), (64, 7, True)],
+)
+def test_int8_decode_layers_reuse_matching_schedule(page_size, num_sms, padding):
+    contexts, tables, schedule = Span(), Span(), object()
+    metadata = NS(
+        block_table=tables,
+        schedule_metadata=schedule,
+        indices=None,
+        requires_padding=padding,
+        per_req_decode_lens=None,
+    )
+    step = NS(
+        decode=metadata,
+        _sail_paged_schedule_key=(64, 7, (1, 64, 128, "int8"), False),
+    )
+    calls = []
+
+    def rebuild(*args, indices):
+        assert indices is None
+        calls.append("rebuild")
+        return "rebuilt"
+
+    inputs = function(
+        "vllm_sail/attention/ops/mla_sparse.py",
+        "_paged_decode_inputs",
+        {
+            "torch": NS(int8="int8"),
+            "current_platform": NS(
+                is_ppu=lambda: True, is_device_capability=lambda cap: cap == (8, 0)
+            ),
+            "get_num_sms": lambda: num_sms,
+            "_paged_decode_rows": lambda *args, **kwargs: (contexts, tables, None),
+            "get_paged_mqa_logits_metadata": rebuild,
+        },
+    )
+    reuse = (page_size, num_sms, padding) == (64, 7, False)
+    for _ in range(2):
+        assert inputs(
+            step, contexts, NS(shape=(3,)), 1, page_size, 64, 128, "int8", False
+        ) == (contexts, tables, None, schedule if reuse else "rebuilt")
+    assert calls == ([] if reuse else ["rebuild"] * 2)
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_m890_builder_marks_only_native_varlen_or_flattened_schedules(
+    modules, fp4, prepared
+):
+    builder = NS(
+        indexer_uses_fp4=fp4,
+        supports_varlen=fp4 and prepared,
+        use_flattening=not fp4 and prepared,
+    )
+    namespace, calls, _ = _paged_namespace(modules, ppu=True)
+    paged = function(PATCH, "_ppu_paged_metadata", namespace)
+    geometry = (1, 64, 128, "int8" if fp4 else "fp8")
+    indices = object() if fp4 and prepared else None
+    fallback_ids = object()
+    namespace["torch"].arange = lambda *args, **kw: NS(
+        repeat_interleave=lambda next_n: fallback_ids
+    )
+    namespace["_upstream_build"] = lambda *args: NS(
+        decode=DecodeSchedule(
+            indices=indices,
+            schedule_metadata=paged(Span(), 64, 7, geometry, indices=indices),
+        )
+    )
+    step = function(PATCH, "_build_wrapper", namespace)(builder, 0, None)
+
+    assert len(calls) == 1
+    assert calls[0][-1] is (fallback_ids if fp4 and not prepared else indices)
+    assert getattr(step, "_sail_paged_schedule_key", None) == (
+        (64, 7, geometry, fp4) if prepared else None
+    )
+    assert step.decode.indices is indices
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+@pytest.mark.parametrize("mismatch", [None, "page", "cu", "padding", "indices"])
+def test_m890_decode_layers_reuse_matching_schedule_and_ids(fp4, mismatch):
+    contexts, tables, schedule = Span(), Span(), object()
+    indices = Span()
+    indices.shape = (3,)
+    metadata = NS(
+        block_table=tables,
+        schedule_metadata=schedule,
+        indices=indices if fp4 and mismatch != "indices" else None,
+        requires_padding=mismatch == "padding",
+        per_req_decode_lens=None,
+    )
+    step = NS(
+        decode=metadata,
+        _sail_paged_schedule_key=(64, 7, (1, 64, 128, "int8" if fp4 else "fp8"), fp4),
+    )
+    calls = []
+    rebuilt_ids = object()
+
+    def rebuild(*args, indices):
+        assert indices is (rebuilt_ids if fp4 else None)
+        calls.append("rebuild")
+        return "rebuilt"
+
+    def flatten(*args, need_request_ids):
+        assert need_request_ids is fp4
+        assert args[4] is metadata.indices
+        return contexts, tables, rebuilt_ids if fp4 else None
+
+    inputs = function(
+        "vllm_sail/attention/ops/mla_sparse.py",
+        "_paged_decode_inputs",
+        {
+            "torch": NS(int8="int8", float8_e4m3fn="fp8"),
+            "current_platform": NS(
+                is_ppu=lambda: True, is_device_capability=lambda cap: cap == 89
+            ),
+            "get_num_sms": lambda: 8 if mismatch == "cu" else 7,
+            "_paged_decode_rows": flatten,
+            "get_paged_mqa_logits_metadata": rebuild,
+        },
+    )
+    rebuild_schedule = mismatch in ("page", "cu", "padding") or (
+        fp4 and mismatch == "indices"
+    )
+    expected_ids = rebuilt_ids if rebuild_schedule else indices
+    for _ in range(2):
+        used = inputs(
+            step,
+            contexts,
+            NS(shape=(3,)),
+            1,
+            32 if mismatch == "page" else 64,
+            64,
+            128,
+            "fp8",
+            fp4,
+        )
+        assert used == (
+            contexts,
+            tables,
+            expected_ids if fp4 else None,
+            "rebuilt" if rebuild_schedule else schedule,
+        )
+    assert calls == (["rebuild"] * 2 if rebuild_schedule else [])
 
 
 def test_prebuilt_metadata_keeps_request_ids_after_upstream_flattens(modules):
@@ -280,11 +455,12 @@ def test_selected_upstream_producer_preserves_the_same_table(
         use_flattening=False,
         supports_varlen=False,
         use_pcp=False,
+        use_shardq=False,
+        fused_mqa_topk_eligible=False,
         max_prefill_buffer_size=128,
         indexer_uses_fp4=False,
         vllm_config=object(),
         dcp_world_size=1,
-        tp_size=1,
         _prefill_split_seq_lens=lambda values: values,
         _split_indexer_prefill_chunks=lambda *args, **kwargs: [],
     )
@@ -295,7 +471,6 @@ def test_selected_upstream_producer_preserves_the_same_table(
             float32="float32",
         ),
         "envs": NS(VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=1),
-        "tp_prefill_row_sharding_supported": lambda config, dcp, pcp, tp: False,
         "split_decodes_and_prefills": lambda *args, **kwargs: (0, 1, 0, 1),
         "DeepseekV32IndexerMetadata": lambda **kwargs: NS(**kwargs),
         "DeepseekV32IndexerPrefillMetadata": lambda chunks, **kwargs: NS(
@@ -305,3 +480,6 @@ def test_selected_upstream_producer_preserves_the_same_table(
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     result = namespace["build"](builder, 0, common)
     assert result.block_table is block_table
+    assert result.slot_mapping is common.slot_mapping
+    assert result.prefill.shardq_gather_indices is None
+    assert result.prefill.max_prefill_seq_len == 17

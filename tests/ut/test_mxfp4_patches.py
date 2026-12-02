@@ -6,7 +6,7 @@ CPU runner with no vLLM:
 
 * **Bare-CPU import + metadata shape.** The leaf module defines its
   replacements without importing vLLM at module scope; its mandatory
-  ``reason`` / ``affected_versions`` / ``remove_when`` metadata is asserted
+  ``reason`` / ``remove_when`` metadata is asserted
   from ``METADATA`` and by AST-scanning every ``patch`` call.
 * **Behaviour against stubs.** ``install()`` is exercised against throwaway
   stand-ins for the two upstream modules, asserting each patch lands and
@@ -32,7 +32,7 @@ from vllm_sail.patch.utils import PATCH_REGISTRY
 MODULE_PATH = (
     Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement" / "mxfp4.py"
 )
-REQUIRED_METADATA = ("reason", "affected_versions", "remove_when")
+REQUIRED_METADATA = ("reason", "remove_when")
 N_TARGETS = 10
 
 
@@ -86,10 +86,10 @@ def _register_chain(
     for parent_name, child_name in zip(chain, chain[1:], strict=False):
         parent = modules[parent_name]
         attribute = child_name.rpartition(".")[2]
-        if hasattr(parent, attribute):
-            monkeypatch.setattr(parent, attribute, modules[child_name])
-        else:
-            setattr(parent, attribute, modules[child_name])
+        # Force the binding: with real vLLM already imported, a from-import
+        # resolves through the parent's attribute and would bypass the stub
+        # leaf in sys.modules entirely.
+        monkeypatch.setattr(parent, attribute, modules[child_name], raising=False)
 
 
 class _StubState:
@@ -230,6 +230,9 @@ def _build_stub_vllm(
         def apply_vllm_mapper(self, mapper):
             pass
 
+    class GptOssMxfp4Config(Mxfp4Config):
+        pass
+
     class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         def __init__(self, moe):
             super().__init__(moe)
@@ -252,6 +255,7 @@ def _build_stub_vllm(
 
     quant_mxfp4 = types.ModuleType("vllm.model_executor.layers.quantization.mxfp4")
     quant_mxfp4.Mxfp4Config = Mxfp4Config  # type: ignore[attr-defined]
+    quant_mxfp4.GptOssMxfp4Config = GptOssMxfp4Config  # type: ignore[attr-defined]
     quant_mxfp4.GptOssMxfp4MoEMethod = GptOssMxfp4MoEMethod  # type: ignore[attr-defined]
     quant_mxfp4.Mxfp4MoEMethod = Mxfp4MoEMethod  # type: ignore[attr-defined]
     quant_mxfp4._use_k3_situ_aiter = _use_k3_situ_aiter  # type: ignore[attr-defined]
@@ -288,11 +292,10 @@ def test_module_imports_on_bare_cpu(mxfp4_module) -> None:
 def test_metadata_shape(mxfp4_module) -> None:
     metadata = mxfp4_module.METADATA
     assert len(metadata) == N_TARGETS
-    for target, reason, affected, remove_when in metadata:
+    for target, reason, remove_when in metadata:
         assert target.startswith("vllm."), target
-        for value in (reason, affected, remove_when):
+        for value in (reason, remove_when):
             assert isinstance(value, str) and value.strip(), target
-        assert ">=" in affected and "<" in affected, target
         assert remove_when.strip().lower() != "todo", target
 
 
@@ -387,6 +390,19 @@ def test_config_init_and_from_config(
     assert config.ignored_layers == ["mtp"]
     assert config.fp8_channelwise_layers == []
     _Platform.ppu = True
+
+    # ple_quant_scheme rides along for bugfix/qwen4_exp_ple_quant_scheme;
+    # upstream from_config drops it, and one patch per target means this
+    # replacement is the only place to attach it.
+    config = Mxfp4Config.from_config({"ple_quant_scheme": "fp8_pertensor"})
+    assert config.ple_quant_scheme == "fp8_pertensor"
+    assert not hasattr(Mxfp4Config.from_config({}), "ple_quant_scheme")
+    assert not hasattr(Mxfp4Config.from_config(None), "ple_quant_scheme")
+    # The classmethod delegation must keep the caller's cls.
+    subclass = modules["quant_mxfp4"].GptOssMxfp4Config
+    oss = subclass.from_config({"ple_quant_scheme": "fp8_pertensor"})
+    assert type(oss) is subclass
+    assert oss.ple_quant_scheme == "fp8_pertensor"
 
 
 @pytest.mark.requires_runtime
@@ -782,6 +798,24 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
         namespace,
     )
     assert fn(SimpleNamespace(moe_backend=backend)) == expected
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("name", ["_use_k3_situ_aiter", "_use_k3_situ_int4_gfx942"])
+def test_rocm_requant_does_not_select_aiter_on_ppu(
+    upstream_source_root, monkeypatch, name
+):
+    """PPU's CUDA-compatible identity must not trigger ROCm-specific weight shuffling."""
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(is_rocm=lambda: False)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+    monkeypatch.setitem(sys.modules, "vllm._aiter_ops", None)
+    select = function(
+        upstream_source_root / "vllm/model_executor/layers/quantization/mxfp4.py",
+        name,
+        {},
+    )
+    assert select(SimpleNamespace()) is False
 
 
 @pytest.mark.upstream_source
