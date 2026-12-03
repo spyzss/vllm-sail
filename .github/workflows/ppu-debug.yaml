@@ -33,6 +33,11 @@ on:
         required: false
         type: string
         default: ""
+      candidate_deps_run_id:
+        description: Optional earlier candidate run supplying the hash-checked pytest dependency
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -92,7 +97,7 @@ jobs:
 
   prepare-reuse-deps:
     name: Prepare offline upstream reuse dependency
-    if: inputs.target == 'upstream-reuse-candidates'
+    if: inputs.target == 'upstream-reuse-candidates' && inputs.candidate_deps_run_id == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,7 +119,10 @@ jobs:
 
   upstream-reuse-candidates:
     name: Offline whole files (shard ${{ matrix.shard }})
-    if: inputs.target == 'upstream-reuse-candidates'
+    if: >-
+      !cancelled() && inputs.target == 'upstream-reuse-candidates' &&
+      (needs.prepare-reuse-deps.result == 'success' ||
+      (needs.prepare-reuse-deps.result == 'skipped' && inputs.candidate_deps_run_id != ''))
     needs: prepare-reuse-deps
     strategy:
       fail-fast: false
@@ -127,5 +135,6 @@ jobs:
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
       candidate_files: ${{ inputs.candidate_files }}
+      candidate_deps_run_id: ${{ inputs.candidate_deps_run_id }}
       candidate_shard: ${{ matrix.shard }}
       candidate_shards: ${{ strategy.job-total }}

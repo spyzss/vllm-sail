@@ -691,6 +691,7 @@ def test_debug_structure():
         "models",
         "accuracy_models",
         "candidate_files",
+        "candidate_deps_run_id",
     }
     assert inputs["build_run_id"]["type"] == "string"
     assert inputs["build_run_id"]["required"] is True
@@ -735,16 +736,22 @@ def test_debug_structure():
         ),
     }
     expected_jobs["upstream-reuse-candidates"] = (
-        "inputs.target == 'upstream-reuse-candidates'",
+        "!cancelled() && inputs.target == 'upstream-reuse-candidates' && "
+        "(needs.prepare-reuse-deps.result == 'success' || "
+        "(needs.prepare-reuse-deps.result == 'skipped' && "
+        "inputs.candidate_deps_run_id != ''))",
         "_ppu-upstream-reuse.yaml",
         {
             "candidate_files": "${{ inputs.candidate_files }}",
+            "candidate_deps_run_id": "${{ inputs.candidate_deps_run_id }}",
             "candidate_shard": "${{ matrix.shard }}",
             "candidate_shards": "${{ strategy.job-total }}",
         },
     )
     prepare = jobs["prepare-reuse-deps"]
-    assert prepare["if"] == "inputs.target == 'upstream-reuse-candidates'"
+    assert prepare["if"] == (
+        "inputs.target == 'upstream-reuse-candidates' && inputs.candidate_deps_run_id == ''"
+    )
     assert prepare["runs-on"] == "ubuntu-latest"
     assert "--require-hashes" in prepare["steps"][1]["run"]
     assert set(jobs) == set(expected_jobs) | {"prepare-reuse-deps"}
@@ -3487,6 +3494,7 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "candidate_shard",
         "candidate_shards",
         "candidate_files",
+        "candidate_deps_run_id",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
@@ -3503,6 +3511,15 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     verify = job["steps"][job["steps"].index(upstream) + 1]
     assert verify["env"]["EXPECTED_SHA"] == upstream["with"]["ref"]
     assert "rev-parse HEAD" in verify["run"]
+    dependency = next(
+        s
+        for s in job["steps"]
+        if s["name"] == "Download staged pytest plugin on the host"
+    )
+    run_id = "${{ inputs.candidate_deps_run_id || github.run_id }}"
+    assert dependency["with"]["run-id"] == run_id
+    assert dependency["with"]["name"] == "ppu-whole-file-deps-" + run_id
+    assert dependency["with"]["repository"] == "${{ github.repository }}"
     runtime = next(
         s for s in job["steps"] if "ppu_runtime_container.sh" in s.get("run", "")
     )

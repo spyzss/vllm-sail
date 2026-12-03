@@ -25,6 +25,9 @@ on:
       candidate_files:
         type: string
         default: ""
+      candidate_deps_run_id:
+        type: string
+        default: ""
       candidate_shards:
         type: number
         default: 0
@@ -127,8 +130,11 @@ jobs:
         if: inputs.candidate_shard > 0
         uses: actions/download-artifact@v4
         with:
-          name: ppu-whole-file-deps-${{ github.run_id }}
+          name: ppu-whole-file-deps-${{ inputs.candidate_deps_run_id || github.run_id }}
           path: ${{ steps.runtime.outputs.wheels }}/test-deps
+          run-id: ${{ inputs.candidate_deps_run_id || github.run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
 
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
