@@ -488,6 +488,11 @@ if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_
     (umask 077; printf '%s\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") 9>&- || true
 fi
 "${create[@]}" 9>&- >"${artifact_dir}/container-id.txt"
+if [[ "${network}" == none ]]; then
+    actual_network=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "${container}" 9>&-)
+    printf '%s\n' "${actual_network}" >"${artifact_dir}/docker-network-mode.txt"
+    [[ "${actual_network}" == none ]] || { echo "Expected Docker network mode none" >&2; exit 2; }
+fi
 if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
     created_cid=$(tr -d '[:space:]' < "${artifact_dir}/container-id.txt" 2>/dev/null || true)
     if [[ -n "${created_cid}" ]]; then

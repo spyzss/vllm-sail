@@ -120,6 +120,13 @@ jobs:
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
 
+      - name: Download staged pytest plugin on the host
+        if: inputs.candidate_shard > 0
+        uses: actions/download-artifact@v4
+        with:
+          name: ppu-whole-file-deps-${{ github.run_id }}
+          path: ${{ steps.runtime.outputs.wheels }}/test-deps
+
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
         uses: actions/github-script@v7

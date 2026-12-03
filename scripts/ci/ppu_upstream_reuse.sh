@@ -52,19 +52,16 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if [[ -n "${REUSE_CANDIDATE_SHARD:-}" ]]; then
+    export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+    python "${ROOT_DIR}/tests/upstream_reuse/whole_files/verify_network.py" \
+        "${REUSE_RESULTS_DIR}/offline-network.json"
+fi
 python -m pip install --no-index --no-deps --force-reinstall \
     "${WHEELS_DIR}"/vllm/*.whl "${WHEELS_DIR}"/vllm-sail/*.whl
 if [[ -n "${REUSE_CANDIDATE_SHARD:-}" ]]; then
-    export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
-    python - <<'PYOFFLINE'
-import os
-from pathlib import Path
-
-assert {dev.name for dev in Path("/sys/class/net").iterdir()} == {"lo"}, "expected loopback-only network namespace"
-for variable in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE", "PIP_NO_INDEX"):
-    assert os.environ[variable] == "1", variable
-PYOFFLINE
-    ppu_ci_install_if_missing --no-index 'pytest-asyncio>=1'
+    python -m pip install --no-index --no-deps --require-hashes \
+        --find-links "${WHEELS_DIR}/test-deps" -r "${ROOT_DIR}/tests/upstream_reuse/whole_files/requirements.txt"
 fi
 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
     ppu_ci_install_wheel_dependency transformers '' --no-cache-dir \
@@ -122,7 +119,8 @@ identity = {
     "810e": "skipped: runner unavailable",
 }
 if os.environ.get("REUSE_CANDIDATE_SHARD"):
-    identity["network_interfaces"] = sorted(dev.name for dev in Path("/sys/class/net").iterdir())
+    proof = json.loads((Path(os.environ["REUSE_RESULTS_DIR"]) / "offline-network.json").read_text())
+    identity["network_interfaces"] = proof["active"]
 print(json.dumps(identity, sort_keys=True))
 (Path(os.environ["REUSE_RESULTS_DIR"]) / "runtime-identity.json").write_text(
     json.dumps(identity, sort_keys=True, indent=2) + "\n"

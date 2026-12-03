@@ -741,11 +741,18 @@ def test_debug_structure():
             "candidate_shards": "${{ strategy.job-total }}",
         },
     )
-    assert set(jobs) == set(expected_jobs)
+    prepare = jobs["prepare-reuse-deps"]
+    assert prepare["if"] == "inputs.target == 'upstream-reuse-candidates'"
+    assert prepare["runs-on"] == "ubuntu-latest"
+    assert "--require-hashes" in prepare["steps"][1]["run"]
+    assert set(jobs) == set(expected_jobs) | {"prepare-reuse-deps"}
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
-        assert "needs" not in job
+        if job_id == "upstream-reuse-candidates":
+            assert job["needs"] == "prepare-reuse-deps"
+        else:
+            assert "needs" not in job
         assert job["uses"] == f"./.github/workflows/{target}"
         assert job["with"] == {
             "pr_mode": False,
@@ -3460,7 +3467,8 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
     runners = {
         name
         for name, text in texts.items()
-        if "tests/upstream_reuse" in text
+        if "tests/upstream_reuse"
+        in text.replace("tests/upstream_reuse/whole_files/requirements.txt", "")
         or 'ppu_runtime_container.sh" upstream-reuse' in text
     }
     assert runners == {"_ppu-upstream-reuse.yaml"}
@@ -3577,6 +3585,7 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
         "docker": (
             "import json,os,sys\n"
             "with open(os.environ['DOCKER_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "if sys.argv[1:2] == ['inspect']: print('none')\n"
             "if sys.argv[1:3] == ['image','inspect']: print('sha256:'+'d'*64)\n"
         ),
     }
