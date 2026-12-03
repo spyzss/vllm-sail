@@ -47,6 +47,32 @@ def test_offline_view_exposes_pinned_repository_inputs_without_source_package(tm
         runner.close()
 
 
+def test_endpoint_fixture_entry_point_is_visible_to_its_test(tmp_path):
+    pytest.importorskip("setuptools")
+    module = "tests/plugins_tests/test_endpoint_plugins.py"
+    plugin = tmp_path / "tests/plugins/vllm_add_dummy_endpoint_plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "probe_endpoint.py").write_text("name = 'local example'\n")
+    (plugin / "setup.py").write_text(
+        "from setuptools import setup\n"
+        "setup(name='example-endpoint', version='1', py_modules=['probe_endpoint'], "
+        "entry_points={'vllm.endpoint_plugins': ['sample = probe_endpoint:name']})\n"
+    )
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--optional', action='store_true')\n"
+    )
+    (tmp_path / module).parent.mkdir()
+    (tmp_path / module).write_text(
+        "from importlib.metadata import entry_points\n"
+        "def test_example():\n"
+        "    (entry,) = entry_points(group='vllm.endpoint_plugins', name='sample')\n"
+        "    assert entry.load() == 'local example'\n"
+    )
+    result = run_module(tmp_path, module, tmp_path / "reports")
+    assert result["status"] == "passed" and result["passed"] == 1
+
+
 def test_whole_file_probe_records_hidden_child_skip_and_partial_pass(tmp_path):
     (tmp_path / "conftest.py").write_text(
         "def pytest_addoption(parser):\n"

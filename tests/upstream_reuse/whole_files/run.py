@@ -128,6 +128,25 @@ def run_module(view: Path, module: str, output: Path) -> dict:
     start = time.monotonic()
     timed_out = False
     with (output / "pytest.log").open("w", encoding="utf-8") as log:
+        if module == "tests/plugins_tests/test_endpoint_plugins.py":
+            # The upstream example is pure Python. Generate its entry-point
+            # metadata in our writable test copy and expose it to this file.
+            plugin = view / "tests/plugins/vllm_add_dummy_endpoint_plugin"
+            setup = subprocess.run(
+                [sys.executable, "setup.py", "egg_info"],
+                cwd=plugin,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            if setup.returncode:
+                return {
+                    "status": "fixture_error",
+                    "exit_code": setup.returncode,
+                    "seconds": round(time.monotonic() - start, 1),
+                    **counts_from_events(events),
+                }
+            env["PYTHONPATH"] += os.pathsep + str(plugin)
         proc = subprocess.Popen(
             command,
             cwd=view,
