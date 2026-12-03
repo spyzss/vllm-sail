@@ -97,7 +97,11 @@ def terminate_tree(process):
 
 
 def run_module(
-    view: Path, module: str, output: Path, names: list[str] | None = None
+    view: Path,
+    module: str,
+    output: Path,
+    names: list[str] | None = None,
+    exact_node: str | None = None,
 ) -> dict:
     output.mkdir()
     events = output / "events.jsonl"
@@ -106,11 +110,13 @@ def run_module(
         PYTHONPATH=os.pathsep.join((str(view), str(HERE), str(PARTIAL))),
         REUSE_EVENTS=str(events),
     )
+    if exact_node is not None:
+        env["PYTHONUNBUFFERED"] = "1"
     command = [
         sys.executable,
         "-m",
         "pytest",
-        module,
+        exact_node or module,
         "-p",
         "_sail_whole_file_reports",
         *(["-p", "sail_partial_selection"] if names is not None else []),
@@ -121,6 +127,11 @@ def run_module(
         "--tb=short",
         "-q",
         "-rs",
+        *(
+            ["--capture=tee-sys", "-o", f"faulthandler_timeout={MODULE_TIMEOUT - 30}"]
+            if exact_node is not None
+            else []
+        ),
     ]
     start = time.monotonic()
     timed_out = False
@@ -143,6 +154,21 @@ def run_module(
     counts = counts_from_events(
         events, None if names is None else {f"{module}::{name}" for name in names}
     )
+    if exact_node is not None and events.is_file():
+        with events.open() as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    break
+                event = json.loads(line)
+                if event["event"] == "collected" and set(event["nodes"]) - {exact_node}:
+                    raise ValueError(
+                        f"Collection exceeded the requested node {exact_node}"
+                    )
+                if (
+                    event["event"] in {"started", "phase"}
+                    and event["node"] != exact_node
+                ):
+                    raise ValueError(f"Unexpected execution outside {exact_node}")
     status = "not_passed"
     if timed_out:
         status = "timeout"
@@ -167,22 +193,39 @@ def main():
     parser.add_argument("--shard", required=True, type=int)
     parser.add_argument("--shards", required=True, type=int)
     args = parser.parse_args()
-    modules = assigned_modules(
-        os.environ["EXPECTED_VLLM_COMMIT"], args.shard, args.shards, PARTIAL
-    )
-    selected = json.loads((PARTIAL / "manifest.json").read_text())["modules"]
-    output = Path(os.environ["REUSE_RESULTS_DIR"]) / "partial-files"
+    partial = json.loads((PARTIAL / "manifest.json").read_text())
+    pending = json.loads((HERE.parent / "partial_pending.json").read_text())
+    pin = os.environ["EXPECTED_VLLM_COMMIT"]
+    if partial["upstream_sha"] != pin or pending["upstream_sha"] != pin:
+        raise ValueError("Recovery requires the same pinned vLLM as the original run")
+    if pending["candidate_commit"] != SELECTION_REVISION:
+        raise ValueError("Candidate revision mismatch")
+    nodes = pending["nodes"]
+    allowed = {
+        f"{module}::{name}"
+        for module, names in partial["modules"].items()
+        for name in names
+    }
+    if (
+        not nodes
+        or nodes != sorted(set(nodes))
+        or any(n.partition("[")[0] not in allowed for n in nodes)
+        or not 1 <= args.shard <= args.shards <= len(nodes)
+    ):
+        raise ValueError("Invalid list of previously uncompleted parameter nodes")
+    selected = nodes[args.shard - 1 :: args.shards]
+    output = Path(os.environ["REUSE_RESULTS_DIR"]) / "partial-retry"
     output.mkdir()
     (output / "plan.json").write_text(
         json.dumps(
             {
                 "shard": args.shard,
                 "shards": args.shards,
-                "modules": modules,
-                "definitions": {m: selected[m] for m in modules},
+                "nodes": selected,
+                "first_run": pending["first_run"],
                 "candidate_commit": SELECTION_REVISION,
-                "timeout_seconds": MODULE_TIMEOUT,
-                "upstream_sha": os.environ["EXPECTED_VLLM_COMMIT"],
+                "timeout_per_node_seconds": MODULE_TIMEOUT,
+                "upstream_sha": pin,
                 "sail_sha": os.environ["TESTED_SAIL_COMMIT"],
                 "wheel_sha": os.environ["EXPECTED_SAIL_COMMIT"],
             },
@@ -207,13 +250,17 @@ def main():
         ):
             (view / name).symlink_to(runner.root / name)
         with (output / "results.jsonl").open("w", encoding="utf-8") as summary:
-            for index, module in enumerate(modules):
-                result = run_module(view, module, output / str(index), selected[module])
+            for index, node in enumerate(selected):
+                module, _, name = node.partition("[")[0].partition("::")
+                result = run_module(view, module, output / str(index), [name], node)
                 summary.write(
-                    json.dumps({"module": module, "artifact": index, **result}) + "\n"
+                    json.dumps(
+                        {"node": node, "module": module, "artifact": index, **result}
+                    )
+                    + "\n"
                 )
                 summary.flush()
-                print(f"{module} {result}", flush=True)
+                print(f"{node} {result}", flush=True)
                 failures += result["status"] != "passed"
     finally:
         runner.close()

@@ -16,7 +16,7 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf, upstream-reuse-partial]
+        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf, upstream-reuse-pending]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
@@ -87,7 +87,7 @@ jobs:
 
   prepare-reuse-deps:
     name: Prepare offline upstream reuse dependency
-    if: inputs.target == 'upstream-reuse-partial'
+    if: inputs.target == 'upstream-reuse-pending'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -107,15 +107,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  upstream-reuse-partial:
-    name: Offline partial tests (shard ${{ matrix.shard }})
-    if: inputs.target == 'upstream-reuse-partial'
+  upstream-reuse-pending:
+    name: Offline pending nodes (shard ${{ matrix.shard }})
+    if: inputs.target == 'upstream-reuse-pending'
     needs: prepare-reuse-deps
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     uses: ./.github/workflows/_ppu-upstream-reuse.yaml
     with:
       pr_mode: false

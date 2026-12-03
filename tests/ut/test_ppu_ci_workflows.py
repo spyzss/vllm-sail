@@ -702,7 +702,7 @@ def test_debug_structure():
         "model-tests",
         "accuracy-tests",
         "kernel-perf",
-        "upstream-reuse-partial",
+        "upstream-reuse-pending",
     ]
     assert inputs["target"]["default"] == "both"
     assert inputs["models"]["type"] == "string"
@@ -733,8 +733,8 @@ def test_debug_structure():
             {},
         ),
     }
-    expected_jobs["upstream-reuse-partial"] = (
-        "inputs.target == 'upstream-reuse-partial'",
+    expected_jobs["upstream-reuse-pending"] = (
+        "inputs.target == 'upstream-reuse-pending'",
         "_ppu-upstream-reuse.yaml",
         {
             "candidate_shard": "${{ matrix.shard }}",
@@ -742,14 +742,14 @@ def test_debug_structure():
         },
     )
     prepare = jobs["prepare-reuse-deps"]
-    assert prepare["if"] == "inputs.target == 'upstream-reuse-partial'"
+    assert prepare["if"] == "inputs.target == 'upstream-reuse-pending'"
     assert prepare["runs-on"] == "ubuntu-latest"
     assert "--require-hashes" in prepare["steps"][1]["run"]
     assert set(jobs) == set(expected_jobs) | {"prepare-reuse-deps"}
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
-        if job_id == "upstream-reuse-partial":
+        if job_id == "upstream-reuse-pending":
             assert job["needs"] == "prepare-reuse-deps"
         else:
             assert "needs" not in job
