@@ -16,7 +16,7 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf]
+        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf, upstream-reuse]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
@@ -82,5 +82,18 @@ jobs:
     uses: ./.github/workflows/_ppu-kernel-perf.yaml
     with:
       pr_mode: false
+      build_run_id: ${{ inputs.build_run_id }}
+      wheel_source_sha: ${{ inputs.wheel_source_sha }}
+
+  upstream-reuse:
+    name: PPU upstream reuse for PR 432
+    if: inputs.target == 'upstream-reuse'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-upstream-reuse.yaml
+    with:
+      pr_mode: true
+      pr_head_sha: 06e5fe6fcbede5c8d57582ea8cf38663c68f1c80
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
