@@ -737,22 +737,16 @@ def test_debug_structure():
         "inputs.target == 'upstream-reuse-pending'",
         "_ppu-upstream-reuse.yaml",
         {
+            "candidate_deps_run_id": "47096361670",
             "candidate_shard": "${{ matrix.shard }}",
             "candidate_shards": "${{ strategy.job-total }}",
         },
     )
-    prepare = jobs["prepare-reuse-deps"]
-    assert prepare["if"] == "inputs.target == 'upstream-reuse-pending'"
-    assert prepare["runs-on"] == "ubuntu-latest"
-    assert "--require-hashes" in prepare["steps"][1]["run"]
-    assert set(jobs) == set(expected_jobs) | {"prepare-reuse-deps"}
+    assert set(jobs) == set(expected_jobs)
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
-        if job_id == "upstream-reuse-pending":
-            assert job["needs"] == "prepare-reuse-deps"
-        else:
-            assert "needs" not in job
+        assert "needs" not in job
         assert job["uses"] == f"./.github/workflows/{target}"
         assert job["with"] == {
             "pr_mode": False,
@@ -3482,6 +3476,7 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "pr_head_sha",
         "build_run_id",
         "wheel_source_sha",
+        "candidate_deps_run_id",
         "candidate_shard",
         "candidate_shards",
     }
@@ -3523,6 +3518,15 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     )
     assert download["with"]["run-id"] == "${{ inputs.build_run_id }}"
     assert download["with"]["name"] == "ppu-wheels-${{ inputs.build_run_id }}"
+    dependency = next(
+        s
+        for s in job["steps"]
+        if s.get("name") == "Download staged pytest plugin on the host"
+    )
+    run_id = "${{ inputs.candidate_deps_run_id || github.run_id }}"
+    assert dependency["with"]["run-id"] == run_id
+    assert dependency["with"]["name"] == f"ppu-whole-file-deps-{run_id}"
+    assert dependency["with"]["repository"] == "${{ github.repository }}"
     upload = next(
         s for s in job["steps"] if s.get("uses") == "actions/upload-artifact@v4"
     )

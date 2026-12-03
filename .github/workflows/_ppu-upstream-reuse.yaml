@@ -18,6 +18,10 @@ on:
         type: string
         default: ""
 
+      candidate_deps_run_id:
+        description: Run containing the pre-staged, hash-locked pytest plugin
+        type: string
+        default: ""
       candidate_shard:
         description: One-based whole-file shard, or zero for strict reuse
         type: number
@@ -124,8 +128,11 @@ jobs:
         if: inputs.candidate_shard > 0
         uses: actions/download-artifact@v4
         with:
-          name: ppu-whole-file-deps-${{ github.run_id }}
+          name: ppu-whole-file-deps-${{ inputs.candidate_deps_run_id || github.run_id }}
           path: ${{ steps.runtime.outputs.wheels }}/test-deps
+          run-id: ${{ inputs.candidate_deps_run_id || github.run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
 
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'

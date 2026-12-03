@@ -85,32 +85,9 @@ jobs:
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
 
-  prepare-reuse-deps:
-    name: Prepare offline upstream reuse dependency
-    if: inputs.target == 'upstream-reuse-pending'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Stage the pinned pytest plugin before the disconnected run
-        run: >-
-          python3 -m pip download --disable-pip-version-check
-          --index-url https://pypi.org/simple --no-deps --only-binary=:all:
-          --require-hashes -r tests/upstream_reuse/whole_files/requirements.txt
-          --dest "${RUNNER_TEMP}/reuse-test-deps"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ppu-whole-file-deps-${{ github.run_id }}
-          path: ${{ runner.temp }}/reuse-test-deps/*.whl
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 7
-
   upstream-reuse-pending:
     name: Offline pending nodes (shard ${{ matrix.shard }})
     if: inputs.target == 'upstream-reuse-pending'
-    needs: prepare-reuse-deps
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -121,5 +98,6 @@ jobs:
       pr_mode: false
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
+      candidate_deps_run_id: "47096361670"
       candidate_shard: ${{ matrix.shard }}
       candidate_shards: ${{ strategy.job-total }}
