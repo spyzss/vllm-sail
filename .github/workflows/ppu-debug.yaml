@@ -94,6 +94,6 @@ jobs:
     uses: ./.github/workflows/_ppu-upstream-reuse.yaml
     with:
       pr_mode: true
-      pr_head_sha: 06e5fe6fcbede5c8d57582ea8cf38663c68f1c80
+      pr_head_sha: 65e841df65d8d18745c9d47e3c9e317ea27dd6e3
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
