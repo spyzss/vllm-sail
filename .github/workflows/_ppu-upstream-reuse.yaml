@@ -22,6 +22,9 @@ on:
         description: One-based whole-file shard, or zero for strict reuse
         type: number
         default: 0
+      candidate_files:
+        type: string
+        default: ""
       candidate_shards:
         type: number
         default: 0
@@ -200,6 +203,7 @@ jobs:
           PPU_CI_DEVICE_COUNT: "1"
           REUSE_CANDIDATE_SHARD: ${{ inputs.candidate_shard }}
           REUSE_CANDIDATE_SHARDS: ${{ inputs.candidate_shards }}
+          REUSE_CANDIDATE_FILES: ${{ inputs.candidate_files }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
         run: bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" upstream-reuse

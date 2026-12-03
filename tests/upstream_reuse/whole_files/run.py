@@ -17,18 +17,39 @@ HERE = Path(__file__).resolve().parent
 MODULE_TIMEOUT = 360
 
 
-def assigned_modules(pin: str, shard: int, shards: int) -> list[str]:
+def assigned_modules(
+    pin: str, shard: int, shards: int, requested: str = ""
+) -> list[str]:
     manifest = json.loads((HERE / "manifest.json").read_text())
     modules = manifest["modules"]
-    if manifest["upstream_sha"] != pin or not 1 <= shard <= shards <= len(modules):
-        raise ValueError("The manifest must match the upstream pin and shard range")
+    if manifest["upstream_sha"] != pin:
+        raise ValueError("The manifest must match the upstream pin")
     if modules != sorted(set(modules)):
         raise ValueError("Expected a sorted manifest of unique modules")
     for name in modules:
         path = Path(name)
         if path.parts[:1] != ("tests",) or ".." in path.parts or path.suffix != ".py":
             raise ValueError(f"Invalid upstream module: {name}")
+    if requested:
+        subset = [name.strip() for name in requested.split(",")]
+        if len(subset) != len(set(subset)) or set(subset) - set(modules):
+            raise ValueError(
+                "Recheck paths must be distinct whole files in the pinned manifest"
+            )
+        modules = sorted(subset)
+    if not 1 <= shard <= shards <= len(modules):
+        raise ValueError("Invalid whole-file shard range")
     return modules[shard - 1 :: shards]
+
+
+def repository_test_view(runner: UpstreamRunner) -> Path:
+    view = runner.runtime_root()
+    # Preserve paths relative to the upstream tests, including Rust snapshots
+    # and packaging metadata. Python must import vllm from the verified wheel.
+    for item in runner.root.iterdir():
+        if item.name not in {"tests", "vllm", ".git"}:
+            (view / item.name).symlink_to(item, target_is_directory=item.is_dir())
+    return view
 
 
 def counts_from_events(path: Path) -> dict:
@@ -84,7 +105,9 @@ def run_module(view: Path, module: str, output: Path) -> dict:
     events = output / "events.jsonl"
     env = dict(
         os.environ,
-        PYTHONPATH=os.pathsep.join((str(view), str(HERE))),
+        PYTHONPATH=os.pathsep.join(
+            (str(view), str(view / "tests/vllm_test_utils"), str(HERE))
+        ),
         REUSE_EVENTS=str(events),
     )
     command = [
@@ -145,7 +168,10 @@ def main():
     parser.add_argument("--shards", required=True, type=int)
     args = parser.parse_args()
     modules = assigned_modules(
-        os.environ["EXPECTED_VLLM_COMMIT"], args.shard, args.shards
+        os.environ["EXPECTED_VLLM_COMMIT"],
+        args.shard,
+        args.shards,
+        os.environ.get("REUSE_CANDIDATE_FILES", ""),
     )
     output = Path(os.environ["REUSE_RESULTS_DIR"]) / "whole-files"
     output.mkdir()
@@ -167,19 +193,7 @@ def main():
     runner = UpstreamRunner(Path(os.environ["VLLM_SOURCE_ROOT"]), strict=True)
     failures = 0
     try:
-        view = runner.runtime_root()
-        # The tests import the installed wheel but use templates, benchmark
-        # helpers and other repository fixtures from the exact upstream checkout.
-        for name in (
-            "examples",
-            "benchmarks",
-            "tools",
-            "recipes",
-            "docs",
-            ".buildkite",
-            "pyproject.toml",
-        ):
-            (view / name).symlink_to(runner.root / name)
+        view = repository_test_view(runner)
         with (output / "results.jsonl").open("w", encoding="utf-8") as summary:
             for index, module in enumerate(modules):
                 result = run_module(view, module, output / str(index))

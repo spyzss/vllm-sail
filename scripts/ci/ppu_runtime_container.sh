@@ -241,6 +241,7 @@ case "${mode}" in
             create+=(
                 --env REUSE_CANDIDATE_SHARD="${REUSE_CANDIDATE_SHARD}"
                 --env REUSE_CANDIDATE_SHARDS="${REUSE_CANDIDATE_SHARDS}"
+                --env REUSE_CANDIDATE_FILES="${REUSE_CANDIDATE_FILES:-}"
                 --env HF_DATASETS_OFFLINE=1 --env PIP_NO_INDEX=1
                 --env HF_HUB_DISABLE_TELEMETRY=1
                 --env VLLM_NO_USAGE_STATS=1

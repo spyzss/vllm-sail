@@ -2,7 +2,14 @@
 import json
 from pathlib import Path
 
-from tests.upstream_reuse.whole_files.run import assigned_modules, run_module
+import pytest
+
+from tests.upstream_reuse._reuse_harness import UpstreamRunner
+from tests.upstream_reuse.whole_files.run import (
+    assigned_modules,
+    repository_test_view,
+    run_module,
+)
 
 
 def test_whole_file_shards_partition_the_pin():
@@ -14,6 +21,30 @@ def test_whole_file_shards_partition_the_pin():
         assigned_modules(manifest["upstream_sha"], index, 24) for index in range(1, 25)
     ]
     assert sorted(path for shard in shards for path in shard) == manifest["modules"]
+
+    first, second = manifest["modules"][:2]
+    assert assigned_modules(manifest["upstream_sha"], 1, 1, f"{second},{first}") == [
+        first,
+        second,
+    ]
+    with pytest.raises(ValueError, match="whole files"):
+        assigned_modules(manifest["upstream_sha"], 1, 1, first + "::test_subset")
+
+
+def test_offline_view_exposes_pinned_repository_inputs_without_source_package(tmp_path):
+    for name in ("tests", "rust", "vllm", ".git"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "setup.py").write_text("# pinned package metadata")
+    runner = UpstreamRunner(tmp_path, strict=True)
+    try:
+        view = repository_test_view(runner)
+        assert (view / "setup.py").samefile(tmp_path / "setup.py")
+        assert (view / "rust").samefile(tmp_path / "rust")
+        assert (view / "tests").is_dir()
+        assert not (view / "vllm").exists()
+        assert not (view / ".git").exists()
+    finally:
+        runner.close()
 
 
 def test_whole_file_probe_records_hidden_child_skip_and_partial_pass(tmp_path):

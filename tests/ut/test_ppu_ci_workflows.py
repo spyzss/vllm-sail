@@ -690,6 +690,7 @@ def test_debug_structure():
         "target",
         "models",
         "accuracy_models",
+        "candidate_files",
     }
     assert inputs["build_run_id"]["type"] == "string"
     assert inputs["build_run_id"]["required"] is True
@@ -737,6 +738,7 @@ def test_debug_structure():
         "inputs.target == 'upstream-reuse-candidates'",
         "_ppu-upstream-reuse.yaml",
         {
+            "candidate_files": "${{ inputs.candidate_files }}",
             "candidate_shard": "${{ matrix.shard }}",
             "candidate_shards": "${{ strategy.job-total }}",
         },
@@ -3484,6 +3486,7 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "wheel_source_sha",
         "candidate_shard",
         "candidate_shards",
+        "candidate_files",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
