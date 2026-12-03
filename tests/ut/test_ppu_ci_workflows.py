@@ -702,6 +702,7 @@ def test_debug_structure():
         "model-tests",
         "accuracy-tests",
         "kernel-perf",
+        "upstream-reuse-partial",
     ]
     assert inputs["target"]["default"] == "both"
     assert inputs["models"]["type"] == "string"
@@ -732,11 +733,26 @@ def test_debug_structure():
             {},
         ),
     }
-    assert set(jobs) == set(expected_jobs)
+    expected_jobs["upstream-reuse-partial"] = (
+        "inputs.target == 'upstream-reuse-partial'",
+        "_ppu-upstream-reuse.yaml",
+        {
+            "candidate_shard": "${{ matrix.shard }}",
+            "candidate_shards": "${{ strategy.job-total }}",
+        },
+    )
+    prepare = jobs["prepare-reuse-deps"]
+    assert prepare["if"] == "inputs.target == 'upstream-reuse-partial'"
+    assert prepare["runs-on"] == "ubuntu-latest"
+    assert "--require-hashes" in prepare["steps"][1]["run"]
+    assert set(jobs) == set(expected_jobs) | {"prepare-reuse-deps"}
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
-        assert "needs" not in job
+        if job_id == "upstream-reuse-partial":
+            assert job["needs"] == "prepare-reuse-deps"
+        else:
+            assert "needs" not in job
         assert job["uses"] == f"./.github/workflows/{target}"
         assert job["with"] == {
             "pr_mode": False,
@@ -3447,11 +3463,12 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
     callers = {
         name for name, text in texts.items() if "_ppu-upstream-reuse.yaml" in text
     }
-    assert callers == {"ppu-build-and-test.yaml"}
+    assert callers == {"ppu-build-and-test.yaml", "ppu-debug.yaml"}
     runners = {
         name
         for name, text in texts.items()
-        if "tests/upstream_reuse" in text
+        if "tests/upstream_reuse"
+        in text.replace("tests/upstream_reuse/whole_files/requirements.txt", "")
         or 'ppu_runtime_container.sh" upstream-reuse' in text
     }
     assert runners == {"_ppu-upstream-reuse.yaml"}
@@ -3465,6 +3482,8 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "pr_head_sha",
         "build_run_id",
         "wheel_source_sha",
+        "candidate_shard",
+        "candidate_shards",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
@@ -3519,18 +3538,19 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
 
 
 @pytest.mark.parametrize(
-    "upstream_sha,count,missing_cache,accepted",
+    "upstream_sha,count,missing_cache,accepted,probe",
     [
-        ("b" * 40, "1", None, True),
-        ("c" * 40, "1", None, False),
-        ("b" * 40, "2", None, False),
-        ("b" * 40, "0", None, False),
-        ("b" * 40, "1", "hub", False),
-        ("b" * 40, "1", "checkpoints", False),
+        ("b" * 40, "1", None, True, False),
+        ("c" * 40, "1", None, False, False),
+        ("b" * 40, "2", None, False, False),
+        ("b" * 40, "0", None, False, False),
+        pytest.param("b" * 40, "1", None, True, True, id="candidates"),
+        ("b" * 40, "1", "hub", False, False),
+        ("b" * 40, "1", "checkpoints", False, False),
     ],
 )
 def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
-    tmp_path, upstream_sha, count, missing_cache, accepted
+    tmp_path, upstream_sha, count, missing_cache, accepted, probe
 ):
     source, upstream, wheels, artifacts, binaries = [
         tmp_path / name for name in ("source", "upstream", "wheels", "artifacts", "bin")
@@ -3565,6 +3585,7 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
         "docker": (
             "import json,os,sys\n"
             "with open(os.environ['DOCKER_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "if sys.argv[1:2] == ['inspect']: print('none')\n"
             "if sys.argv[1:3] == ['image','inspect']: print('sha256:'+'d'*64)\n"
         ),
     }
@@ -3595,6 +3616,8 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
         "UPSTREAM_SHA": upstream_sha,
         "DOCKER_LOG": str(log),
     }
+    if probe:
+        env.update(REUSE_CANDIDATE_SHARD="1", REUSE_CANDIDATE_SHARDS="24")
     result = subprocess.run(
         ["bash", str(ROOT / "scripts/ci/ppu_runtime_container.sh"), "upstream-reuse"],
         env=env,
@@ -3630,6 +3653,11 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
     assert "HF_MODULES_CACHE=/tmp/hf-modules" in args
     assert "HF_HUB_OFFLINE=1" in args
     assert "TRANSFORMERS_OFFLINE=1" in args
+    assert [v for v in args if v.startswith("--network=")] == [
+        "--network=none" if probe else "--network=host"
+    ]
+    if probe:
+        assert {"PIP_NO_INDEX=1", "HF_DATASETS_OFFLINE=1"} <= set(args)
     assert "REUSE_CHECKPOINT_ROOT=" + str(checkpoint_root) in args
     assert "TESTED_SAIL_COMMIT=" + "a" * 40 in args
     assert "EXPECTED_SAIL_COMMIT=" + "e" * 40 in args

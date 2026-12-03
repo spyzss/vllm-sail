@@ -18,6 +18,14 @@ on:
         type: string
         default: ""
 
+      candidate_shard:
+        description: One-based whole-file shard, or zero for strict reuse
+        type: number
+        default: 0
+      candidate_shards:
+        type: number
+        default: 0
+
 permissions:
   contents: read
   actions: read
@@ -27,7 +35,7 @@ jobs:
   upstream-reuse:
     name: Upstream reuse (M890 single card)
     runs-on: 8-ppu-m890p
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.candidate_shard && 185 || 90 }}
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     defaults:
@@ -36,13 +44,16 @@ jobs:
     steps:
       - name: Prepare private runtime directories and Git configuration
         id: runtime
+        env:
+          CANDIDATE_SHARD: ${{ inputs.candidate_shard || '' }}
         run: |
           config="$(mktemp "${RUNNER_TEMP}/git-config.XXXXXX")"
           wheels="$(mktemp -d "${RUNNER_TEMP}/ppu-reuse-wheels.XXXXXX")"
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-reuse-artifacts.XXXXXX")"
-          source_rel=".ppu-reuse-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          suffix="${CANDIDATE_SHARD:+-shard-${CANDIDATE_SHARD}}"
+          source_rel=".ppu-reuse-source${suffix}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
-          upstream_rel=".ppu-reuse-upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          upstream_rel=".ppu-reuse-upstream${suffix}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           upstream="${GITHUB_WORKSPACE}/${upstream_rel}"
           {
             printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
@@ -108,6 +119,13 @@ jobs:
           run-id: ${{ inputs.build_run_id }}
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
+
+      - name: Download staged pytest plugin on the host
+        if: inputs.candidate_shard > 0
+        uses: actions/download-artifact@v4
+        with:
+          name: ppu-whole-file-deps-${{ github.run_id }}
+          path: ${{ steps.runtime.outputs.wheels }}/test-deps
 
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
@@ -180,6 +198,8 @@ jobs:
           PPU_CI_WHEELS_DIR: ${{ steps.runtime.outputs.wheels }}
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           PPU_CI_DEVICE_COUNT: "1"
+          REUSE_CANDIDATE_SHARD: ${{ inputs.candidate_shard }}
+          REUSE_CANDIDATE_SHARDS: ${{ inputs.candidate_shards }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
         run: bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" upstream-reuse
@@ -188,7 +208,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.candidate_shard && format('-shard-{0}', inputs.candidate_shard) || '' }}
           path: |
             ${{ steps.runtime.outputs.artifacts }}/**
             ${{ steps.runtime.outputs.wheels }}/wheel-manifest.json

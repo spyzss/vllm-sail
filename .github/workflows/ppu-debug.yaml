@@ -16,7 +16,7 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf]
+        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf, upstream-reuse-partial]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
@@ -84,3 +84,42 @@ jobs:
       pr_mode: false
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
+
+  prepare-reuse-deps:
+    name: Prepare offline upstream reuse dependency
+    if: inputs.target == 'upstream-reuse-partial'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage the pinned pytest plugin before the disconnected run
+        run: >-
+          python3 -m pip download --disable-pip-version-check
+          --index-url https://pypi.org/simple --no-deps --only-binary=:all:
+          --require-hashes -r tests/upstream_reuse/whole_files/requirements.txt
+          --dest "${RUNNER_TEMP}/reuse-test-deps"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppu-whole-file-deps-${{ github.run_id }}
+          path: ${{ runner.temp }}/reuse-test-deps/*.whl
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  upstream-reuse-partial:
+    name: Offline partial tests (shard ${{ matrix.shard }})
+    if: inputs.target == 'upstream-reuse-partial'
+    needs: prepare-reuse-deps
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    uses: ./.github/workflows/_ppu-upstream-reuse.yaml
+    with:
+      pr_mode: false
+      build_run_id: ${{ inputs.build_run_id }}
+      wheel_source_sha: ${{ inputs.wheel_source_sha }}
+      candidate_shard: ${{ matrix.shard }}
+      candidate_shards: ${{ strategy.job-total }}

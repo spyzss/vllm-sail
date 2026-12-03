@@ -94,7 +94,11 @@ fi
 hf_modules_cache=/tmp/hf-modules
 
 exec 9>/tmp/vllm-sail-ppu-ci.lock
-flock -n 9 || { echo "Another vLLM SAIL PPU job is active on this runner" >&2; exit 2; }
+if [[ "${REUSE_CANDIDATE_SHARD:-0}" != 0 ]]; then
+    flock -w 600 9 || { echo "Timed out waiting for this runner's PPU CI lock" >&2; exit 2; }
+else
+    flock -n 9 || { echo "Another vLLM SAIL PPU job is active on this runner" >&2; exit 2; }
+fi
 
 uid=$(id -u)
 gid=$(id -g)
@@ -158,13 +162,23 @@ for ((index = 0; index < PPU_CI_DEVICE_COUNT; index++)); do
 done
 visible_csv=$(IFS=,; echo "${visible[*]}")
 
+network=host
+if [[ "${mode}" == "upstream-reuse" && "${REUSE_CANDIDATE_SHARD:-0}" != 0 ]]; then
+    if ! [[ "${REUSE_CANDIDATE_SHARD}" =~ ^[1-9][0-9]?$ && "${REUSE_CANDIDATE_SHARDS:-}" =~ ^[1-9][0-9]?$ ]] ||
+        (( REUSE_CANDIDATE_SHARD > REUSE_CANDIDATE_SHARDS )); then
+        echo "Invalid upstream reuse candidate shard" >&2
+        exit 2
+    fi
+    network=none
+fi
+
 create=(
     docker create --name "${container}" --runtime=runc
     --label "io.vllm-sail.managed=true"
     --label "io.vllm-sail.run-id=${run_id_tag}"
     --label "io.vllm-sail.run-attempt=${run_attempt_tag}"
     --label "io.vllm-sail.mode=${mode}"
-    --ipc=host --network=host
+    --ipc=host --network="${network}"
     --mount "type=bind,source=${source_dir},target=/source,readonly"
     --mount "type=bind,source=${artifact_dir},target=/artifacts"
     --env NVIDIA_VISIBLE_DEVICES=void
@@ -227,6 +241,15 @@ mount_snapshot_if_external() {
 
 case "${mode}" in
     upstream-reuse)
+        if [[ "${network}" == none ]]; then
+            create+=(
+                --env REUSE_CANDIDATE_SHARD="${REUSE_CANDIDATE_SHARD}"
+                --env REUSE_CANDIDATE_SHARDS="${REUSE_CANDIDATE_SHARDS}"
+                --env HF_DATASETS_OFFLINE=1 --env PIP_NO_INDEX=1
+                --env HF_HUB_DISABLE_TELEMETRY=1
+                --env VLLM_NO_USAGE_STATS=1
+            )
+        fi
         : "${PPU_CI_UPSTREAM_DIR:?PPU_CI_UPSTREAM_DIR is required for upstream-reuse}"
         [[ "${PPU_CI_DEVICE_COUNT}" == "1" ]] || {
             echo "upstream-reuse requires exactly one M890 device" >&2
@@ -469,6 +492,11 @@ if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_
     (umask 077; printf '%s\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") 9>&- || true
 fi
 "${create[@]}" 9>&- >"${artifact_dir}/container-id.txt"
+if [[ "${network}" == none ]]; then
+    actual_network=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "${container}" 9>&-)
+    printf '%s\n' "${actual_network}" >"${artifact_dir}/docker-network-mode.txt"
+    [[ "${actual_network}" == none ]] || { echo "Expected Docker network mode none" >&2; exit 2; }
+fi
 if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
     created_cid=$(tr -d '[:space:]' < "${artifact_dir}/container-id.txt" 2>/dev/null || true)
     if [[ -n "${created_cid}" ]]; then
