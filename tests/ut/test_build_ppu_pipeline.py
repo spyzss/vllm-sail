@@ -1455,6 +1455,7 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
         "ppu_upstream_reuse.sh": [
             "--no-cache-dir",
             "pytest==9.1.0",
+            "pytest-asyncio==1.4.0",
             "tblib==3.1.0",
             "numba>=0.65",
         ],

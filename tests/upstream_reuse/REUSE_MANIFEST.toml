@@ -521,3 +521,94 @@ nodeids = [
     "tests/kernels/quantization/test_fp8_quant.py::test_dynamic_per_tensor_fp8_quant_all_zero[dtype0]",
 ]
 min_tests = 3
+
+[[entry]]
+id = "chat_stream_processor"
+path = "tests/entrypoints/openai/chat_completion/test_stream_processor.py"
+mode = "direct"
+chips = ["cpu", "890p"]
+category = "entrypoints"
+reason = "Checks tool selection, finish reasons and reasoning metadata from mocked model output."
+hub_repos = []
+min_tests = 5
+
+[[entry]]
+id = "completion_stream_frames"
+path = "tests/entrypoints/openai/completion/test_stream_frame_template.py"
+mode = "direct"
+chips = ["cpu", "890p"]
+category = "entrypoints"
+reason = "Checks byte-identical SSE frames for JSON escaping and template fallback."
+hub_repos = []
+min_tests = 13
+
+[[entry]]
+id = "partial_prefix_cache_primitives"
+path = "tests/v1/core/prefix_cache/test_partial_prefix_cache_primitives.py"
+mode = "direct"
+chips = ["cpu", "890p"]
+category = "core"
+reason = "Checks partial cache hash boundaries, cache events, eviction and metadata reset with synthetic requests."
+hub_repos = []
+min_tests = 15
+
+[[entry]]
+id = "partial_prefix_cache_hits"
+path = "tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py"
+mode = "adapted"
+chips = ["cpu", "890p"]
+category = "core"
+reason = "Checks full-attention partial hits, hybrid copy on write, and Mamba lookahead splitting with synthetic tokens."
+hub_repos = []
+min_tests = 3
+nodeids = [
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py::test_full_attention_keeps_proven_partial_hash_boundary",
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py::test_hybrid_full_attention_partial_hash_hit_uses_cow",
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py::test_mamba_align_split_stops_at_hash_ready_boundary",
+]
+
+[[entry]]
+id = "chat_stream_usage_and_errors"
+path = "tests/entrypoints/openai/chat_completion/test_serving_chat.py"
+mode = "adapted"
+chips = ["cpu", "890p"]
+category = "entrypoints"
+reason = "Checks Python SSE usage, error envelopes, final markers and cancellation using mocked outputs."
+hub_repos = []
+min_tests = 10
+nodeids = [
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_chunks_keep_usage_and_metadata[False]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_serialization_failure_emits_error_and_done",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_errors_preserve_envelope[parser-False]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_errors_preserve_envelope[before_first-False]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_errors_preserve_envelope[after_content-False]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_errors_preserve_envelope[generation-False]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_first_chunk_reports_prompt_tokens_details",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_reasoning_usage_lifecycle_edges[uneven-finish-continuous]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_reasoning_usage_lifecycle_edges[cancel-after-final]",
+    "tests/entrypoints/openai/chat_completion/test_serving_chat.py::test_streaming_reasoning_usage_lifecycle_edges[empty-final-delta-final]",
+]
+
+[[entry]]
+id = "worker_kv_cache_allocation_scope"
+path = "tests/v1/worker/test_kv_cache_allocation_scope.py"
+mode = "adapted"
+chips = ["cpu", "890p"]
+category = "core"
+reason = "Checks KV allocation scope and KV-only wake-up with CPU tensors and a mocked runner."
+hub_repos = []
+min_tests = 2
+nodeids = [
+    "tests/v1/worker/test_kv_cache_allocation_scope.py::test_mrv2_kv_pool_only_wraps_backing_allocation[False]",
+    "tests/v1/worker/test_kv_cache_allocation_scope.py::test_kv_wake_does_not_run_model_runner_recovery",
+]
+
+[[entry]]
+id = "reset_prefix_cache_inflight"
+path = "tests/v1/core/test_reset_prefix_cache_e2e.py"
+mode = "direct"
+chips = ["890p"]
+category = "core"
+reason = "Uses the cached Qwen checkpoint to verify unchanged generation after preempting running requests for prefix cache reset."
+hub_repos = ["Qwen/Qwen3-0.6B"]
+min_tests = 1
