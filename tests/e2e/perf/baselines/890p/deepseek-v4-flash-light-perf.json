@@ -1,0 +1,95 @@
+{
+  "config": {
+    "benchmark_args": {
+      "prefill": [
+        "bench",
+        "forward",
+        "--model",
+        "T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+        "--tensor-parallel-size",
+        "8",
+        "--gpu-memory-utilization",
+        "0.9",
+        "--trust-remote-code",
+        "--seed",
+        "0",
+        "--no-enable-prefix-caching",
+        "--load-format",
+        "dummy",
+        "--max-model-len=102656",
+        "--max-num-batched-tokens=102656",
+        "--max-num-seqs=1",
+        "--seed",
+        "0",
+        "--kv-len-jitter",
+        "0",
+        "--routing",
+        "balanced",
+        "--iters",
+        "20",
+        "--samples",
+        "5",
+        "--case",
+        "prefill_4k=4096",
+        "--case",
+        "prefill_16k=16384"
+      ]
+    },
+    "checkpoint_files_sha256": {
+      "config.json": "b8c9ec247335f86b55e68176d0cfa8af36c1a0dd0326156589943ce8520d49da",
+      "model.safetensors.index.json": "024fc4dd37a0b4c1e69d1b6d97dc83c33d4e168cf4303452cf78bf7b481b7a03",
+      "tokenizer.json": "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+      "tokenizer_config.json": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"
+    },
+    "devices": [
+      "ZW-M890P",
+      "ZW-M890P",
+      "ZW-M890P",
+      "ZW-M890P",
+      "ZW-M890P",
+      "ZW-M890P",
+      "ZW-M890P",
+      "ZW-M890P"
+    ],
+    "groups": {
+      "prefill": {
+        "cases": [
+          "prefill_4k=4096",
+          "prefill_16k=16384"
+        ],
+        "max_model_len": 102656,
+        "max_num_batched_tokens": 102656,
+        "max_num_seqs": 1
+      }
+    },
+    "recipe_config_digest": "88b610f2ae09edc7a2ea1482910840eebf3127ead5ba18048333d2e104d57f1d",
+    "sdk_sha256": "c0c8a191879ad8f18ca4132b728773b7be51ff82edf1abda8c1c66ea2ed87a45",
+    "torch_sha256": "96f32f544250ae4aadcaad3956e4fef7ff2779807a211a8c2bc1190ccbf12db8"
+  },
+  "metrics": {
+    "prefill_16k": {
+      "cv": 0.00035701972234859243,
+      "median_us": 763880.625
+    },
+    "prefill_4k": {
+      "cv": 0.00039548662531008796,
+      "median_us": 207071.1875
+    }
+  },
+  "provenance": {
+    "checkpoint_revision": null,
+    "checkpoint_source": "local_export",
+    "commits": {
+      "vllm": null,
+      "vllm-sail": null
+    },
+    "hardware": "zhenwu_m890",
+    "policy": "deepseek-v4-flash",
+    "precision": "mxfp4",
+    "preset": null,
+    "runtime_image_digest": "@sha256:057dc031c1f48f58241a6127d0e093b71e4fcb06e16f75f4a85bb067ff2d7082",
+    "runtime_image_id": "sha256:a8afbc3b7166498e35c9ace62c102a49d922e8c52e8634a33e1824bc6b8a2815",
+    "variant": "default"
+  },
+  "schema_version": 1
+}

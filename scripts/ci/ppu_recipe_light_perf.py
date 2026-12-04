@@ -50,13 +50,34 @@ def snapshot_provenance(checkpoint):
     return provenance
 
 
+def case_shapes(group, cases, dp_size):
+    if group == "prefill":
+        return cases
+    result = []
+    for case in cases:
+        name, _, shape = case.partition("=")
+        requests, _, request = shape.partition("*")
+        local_batch, remainder = divmod(int(requests), dp_size)
+        if remainder or not local_batch:
+            raise ValueError(
+                f"{name}: concurrency does not divide evenly across DP ranks"
+            )
+        result.append(f"{name}={local_batch}*{request}")
+    return result
+
+
 def commands(
     resolved, groups, checkpoint, results_dir, *, routing="zipf", exclude_sampler=True
 ):
     from ppu_recipe import _parse_flag_entries, _render_entries
 
     sampler_options = ["--exclude-sampler"] if exclude_sampler else []
-    ignored = {"--enable-auto-tool-choice", "--tool-call-parser", "--reasoning-parser"}
+    ignored = {
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "--reasoning-parser",
+        "--speculative-config",
+    }
     result = {}
     for name, group in groups.items():
         limits = {
@@ -101,7 +122,7 @@ def commands(
             "--samples",
             str(SAMPLES),
         ]
-        for case in group["cases"]:
+        for case in case_shapes(name, group["cases"], resolved["dp_size"]):
             result[name].extend(("--case", case))
         result[name].extend(("--output-json", str(results_dir / f"{name}.json")))
     return result
@@ -166,11 +187,14 @@ def read_measurements(path, expected, rank_count, *, routing="zipf"):
         median = row["median_us"]
         if not positive(median) or len(ranks) != rank_count:
             raise ValueError("Invalid benchmark median or rank count")
+        tokens = sum(request["query_len"] for request in expected[name])
         for rank in ranks:
             latency = rank["latency_us"]
             if (
                 rank["finite"] is not True
                 or rank["routing"] != routing
+                or rank["num_tokens"] != tokens
+                or rank["timing_scope"] != "target_only"
                 or latency["timer"] != "graph_events_rank_max"
                 or latency["median"] != median
                 or latency["count"] != ITERS * SAMPLES
@@ -323,6 +347,11 @@ def run(args):
         },
         "provenance": {
             "commits": provenance["commits"],
+            "policy": args.policy.stem,
+            "variant": resolved["variant"],
+            "precision": resolved["precision"],
+            "preset": resolved["preset"],
+            "hardware": resolved["hardware"],
             **checkpoint_info,
             "runtime_image_digest": provenance.get("runtime_image_digest"),
             "runtime_image_id": provenance.get("runtime_image_id"),
@@ -339,7 +368,7 @@ def run(args):
     env = {**os.environ, **resolved["server_env"]}
     for name, argv in cmd.items():
         expected = {}
-        for raw in groups[name]["cases"]:
+        for raw in case_shapes(name, groups[name]["cases"], resolved["dp_size"]):
             case = parse_case(raw)
             expected[case.name] = [asdict(req) for req in case.requests]
         try:

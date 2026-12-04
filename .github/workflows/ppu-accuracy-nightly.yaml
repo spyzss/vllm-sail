@@ -49,7 +49,7 @@ on:
   workflow_dispatch:
     inputs:
       models:
-        description: "Comma-separated legacy catalog keys (blank = all legacy when building wheels, or all Recipe model_sanity when skip_wheel_build=true), recipe:<slug1,slug2>, recipe:all, or light_perf:deepseek-v4.1-flash"
+        description: "Legacy catalog keys, recipe:<slug1,slug2>, recipe:all, light_perf:<policy>, or light_perf:all. Blank uses the Nightly defaults."
         required: false
         default: ""
         type: string
@@ -166,6 +166,8 @@ jobs:
       run_recipe: ${{ steps.select.outputs.run_recipe }}
       full_run: ${{ steps.select.outputs.full_run }}
       run_light_perf: ${{ steps.select.outputs.run_light_perf }}
+      light_perf_models: ${{ steps.select.outputs.light_perf_models }}
+      light_perf_matrix: ${{ steps.select.outputs.light_perf_matrix }}
       target_sha: ${{ steps.select.outputs.target_sha }}
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -352,33 +354,39 @@ jobs:
           skip_wheel_build = os.environ.get("SKIP_WHEEL_BUILD", "false") == "true"
           target_sha = os.environ["TARGET_SHA"]
           output = Path(os.environ["GITHUB_OUTPUT"])
-          light_perf_model = "deepseek-v4.1-flash"
 
-          def validate_light_perf_policy():
+          def select_light_perf(policies):
               try:
-                  select.build_recipe_matrix(light_perf_model, "light_perf")
+                  matrix = select.build_recipe_matrix(policies, "light_perf")
               except ValueError as error:
                   sys.exit(f"Light perf policy is unavailable for the selected target_ref: {error}")
+              slugs = [entry["key"] for entry in matrix["include"]]
+              if not slugs:
+                  sys.exit("Light perf policy is unavailable for the selected target_ref: no policy defines light_perf")
+              if len(slugs) != len(set(slugs)):
+                  sys.exit("Light perf policies must be unique")
+              with output.open("a", encoding="utf-8") as handle:
+                  handle.write("run_light_perf=true\n")
+                  handle.write(f"light_perf_models={','.join(slugs)}\n")
+                  handle.write(f"light_perf_matrix={json.dumps(matrix)}\n")
 
           if requested.startswith("light_perf:"):
-              if requested != f"light_perf:{light_perf_model}":
-                  sys.exit("Unknown light perf policy")
+              policies = requested.removeprefix("light_perf:").strip()
+              if not policies or "," in policies:
+                  sys.exit("Specify light_perf:all or a light perf policy")
               if skip_wheel_build or os.environ["RECIPE_PUBLIC_ENABLED"] != "true":
                   sys.exit("Lightweight performance regression requires Recipe CI and wheels from this run")
-              validate_light_perf_policy()
+              select_light_perf("" if policies == "all" else policies)
               with output.open("a", encoding="utf-8") as handle:
                   handle.write(f"target_sha={target_sha}\n")
                   handle.write(f"full_run={full_run}\n")
-                  handle.write("run_light_perf=true\n")
               sys.exit(0)
 
           if (
               os.environ["SCHEDULED_RECIPE_ENABLED"] == "true"
               and os.environ.get("SCHEDULED_LIGHT_PERF_ENABLED") == "true"
           ):
-              validate_light_perf_policy()
-              with output.open("a", encoding="utf-8") as handle:
-                  handle.write("run_light_perf=true\n")
+              select_light_perf("")
 
           if requested == "recipe:all" or (skip_wheel_build and requested == ""):
               if os.environ["RECIPE_PUBLIC_ENABLED"] != "true":
@@ -619,7 +627,7 @@ jobs:
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
       wheel_source_sha: ${{ needs.select.outputs.target_sha }}
       build_run_id: ${{ github.run_id }}
-      models: deepseek-v4.1-flash
+      models: ${{ needs.select.outputs.light_perf_models }}
       light_perf: true
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
@@ -685,7 +693,7 @@ jobs:
           pattern: ppu-nightly-legacy-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ppu-notify-artifacts
 
-      - name: Fetch public light perf summary
+      - name: Fetch public light perf summaries
         if: steps.configured.outputs.enabled == 'true' && needs.select.outputs.run_light_perf == 'true'
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -705,7 +713,7 @@ jobs:
           NOTIFY_IMAGE_RESULT: ${{ needs.resolve-image.result }}
           NOTIFY_LEGACY_RESULT: ${{ needs.accuracy.result }}
           NOTIFY_RECIPE_RESULT: ${{ needs.recipe-model-sanity.result }}
-          NOTIFY_LIGHT_PERF_SELECTED: ${{ needs.select.outputs.run_light_perf }}
+          NOTIFY_LIGHT_PERF_MATRIX: ${{ needs.select.outputs.light_perf_matrix }}
           NOTIFY_LEGACY_MATRIX: ${{ needs.select.outputs.matrix }}
           NOTIFY_RECIPE_MATRIX: ${{ needs.select.outputs.recipe_matrix }}
           PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}

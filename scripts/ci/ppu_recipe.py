@@ -3670,6 +3670,8 @@ def _resolve_recipe_from_doc(
                 if eff_preset is None and st.get("preset"):
                     eff_preset = st["preset"]
                     break
+        elif tier == "light_perf" and eff_preset is None:
+            eff_preset = tier_cfg.get("preset")
 
     variants_blk = recipe.get("variants", {})
     if eff_variant not in variants_blk:
@@ -3873,11 +3875,6 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
-    if tier == "light_perf" and (
-        dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
-    ):
-        raise ValidationError("The light_perf prefill policy requires a TP recipe")
-
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
         runtime_env["VLLM_SERVER_DEV_MODE"] = "1"
@@ -3933,6 +3930,47 @@ def _resolve_recipe_from_doc(
     _validate_resolved_topology_and_placeholders(
         result, context=resolved_ctx, base_env=base_env
     )
+    if tier == "light_perf":
+        groups = policy["tiers"][tier]["groups"] if policy is not None else {}
+        if (
+            eff_hardware != "zhenwu_m890"
+            or eff_topology["kind"] != "single_node"
+            or _flag_value(ordered, "--pipeline-parallel-size") not in (None, "1")
+        ):
+            raise ValidationError("Light perf requires a single-node M890 recipe")
+        if "decode" in groups:
+            if (
+                dp_val <= 1
+                or not _effective_bool_flag(
+                    ordered,
+                    "--enable-expert-parallel",
+                    ("--no-enable-expert-parallel",),
+                    default=False,
+                    context=resolved_ctx,
+                )
+                or _flag_value(ordered, "--all2all-backend") != "deepep_low_latency"
+            ):
+                raise ValidationError(
+                    "The light_perf decode policy requires DP+EP with deepep_low_latency"
+                )
+            if 128 % dp_val:
+                raise ValidationError(
+                    "Light perf decode concurrency must divide evenly across DP ranks"
+                )
+            group = groups["decode"]
+            if (
+                group["max_model_len"] < 4097
+                or min(group["max_num_seqs"], group["max_num_batched_tokens"])
+                < 256 // dp_val
+            ):
+                raise ValidationError(
+                    "Light perf decode limits cannot fit the selected cases"
+                )
+        elif (
+            dp_val != 1
+            or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
+        ):
+            raise ValidationError("The light_perf prefill policy requires a TP recipe")
     if _check_pd_pair and eff_preset in {"pd_prefill", "pd_decode"}:
         peer_preset = "pd_decode" if eff_preset == "pd_prefill" else "pd_prefill"
         peer_res = _resolve_recipe_from_doc(
@@ -4902,10 +4940,11 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
     fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
     _check_keys(
         groups,
-        allowed={"prefill"},
-        required={"prefill"},
+        allowed={"prefill", "decode"},
         context=context,
     )
+    if len(groups) != 1:
+        raise ValidationError(f"{context}.groups: expected one prefill or decode group")
     names = set()
     for group, raw in groups.items():
         label = f"{context}.groups.{group}"
@@ -4919,6 +4958,13 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
             if type(config[key]) is not int or config[key] < 1:
                 raise ValidationError(f"{label}.{key} must be a positive integer")
         cases = _check_str_list(config["cases"], context=f"{label}.cases")
+        if group == "decode" and cases != [
+            "decode_128=128*1@4097",
+            "decode_256=256*1@4097",
+        ]:
+            raise ValidationError(
+                f"{label}.cases: expected 128 and 256 global requests with a 4096-token prefix"
+            )
         if not cases:
             raise ValidationError(f"{label}.cases must not be empty")
         for case in cases:
@@ -5047,7 +5093,7 @@ def validate_policy_structure(
             light_perf_context = f"{context}.tiers.light_perf"
             light_perf = _check_keys(
                 tiers["light_perf"],
-                allowed={"groups"},
+                allowed={"groups", "preset"},
                 required={"groups"},
                 context=light_perf_context,
             )
@@ -5056,11 +5102,22 @@ def validate_policy_structure(
             _validate_light_perf_groups(
                 light_perf["groups"], context=light_perf_context
             )
-            resolve_recipe(
-                recipe_path,
+            if "preset" in light_perf and (
+                not isinstance(light_perf["preset"], str) or not light_perf["preset"]
+            ):
+                raise ValidationError(
+                    f"{light_perf_context}.preset must be a preset name"
+                )
+            validate_serving_recipe_structure(
+                rec_doc, context=str(recipe_path), validate_expansions=False
+            )
+            _resolve_recipe_from_doc(
+                rec_doc,
+                recipe_label=str(recipe_path),
+                policy=policy,
+                policy_label=context,
                 tier="light_perf",
-                variant=policy_variant,
-                hardware=policy["hardware"],
+                base_env={},
             )
         if "fast_sanity" in tiers:
             fs = _check_keys(

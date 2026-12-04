@@ -227,10 +227,12 @@ enabling the default-branch cron fan-out.
 
 ### On-demand lightweight performance regression
 
-In the **PPU accuracy nightly** Action, set `models` to
-`light_perf:deepseek-v4.1-flash` and build wheels from the selected ref. This runs
-the DeepSeek-V4.1-Flash TP8 prefill cases on eight M890 devices. Future decode
-coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
+In the **PPU accuracy nightly** Action, set `models` to `light_perf:all` or
+`light_perf:<policy>` and build wheels from the selected ref. Use the policy
+filename without `.yaml`, such as `light_perf:deepseek-v4-flash-dp-ep`.
+TP policies measure prefill. DP+EP policies with the `deepep_low_latency`
+backend measure one decode step with a 4096-token prefix per request. The
+runner divides the global decode concurrency across DP ranks.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
