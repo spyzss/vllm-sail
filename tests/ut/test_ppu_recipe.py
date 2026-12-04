@@ -1024,9 +1024,9 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
         assert other + "-only" not in expected
         assert [
             entry["key"]
-            for entry in ppu_e2e_select.build_recipe_matrix("", tier, include_all=True)[
-                "include"
-            ]
+            for entry in ppu_e2e_select.build_recipe_matrix(
+                "", tier, hardware=None, include_all=True
+            )["include"]
         ] == expected
         if tier == "fast_sanity":
             expected_default = [
@@ -1041,7 +1041,7 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
             assert [
                 entry["key"]
                 for entry in ppu_e2e_select.build_recipe_matrix(
-                    "", tier, pr_default=True
+                    "", tier, hardware=None, pr_default=True
                 )["include"]
             ] == expected_default
         with pytest.raises(ValueError, match=f"{other}-only.*has no tier {tier!r}"):
@@ -1354,14 +1354,15 @@ def test_runner_fast_sanity_uses_policy_variant_and_null_layer_override(
 
 
 @pytest.mark.parametrize(
-    ("score", "failed_file", "counts", "failed_phase"),
+    ("score", "failed_file", "counts", "failed_phase", "bootstrap_810e"),
     [
-        (0.9689, None, {}, None),
-        (0.9, None, {}, None),
-        (0.9689, "bench_c16.json", {"completed": 0, "failed": 32}, "measure"),
-        (0.9689, "bench_c16.json", {"completed": 31, "failed": 1}, "measure"),
-        (0.9689, "bench_c16.json", {"completed": 32}, "measure"),
-        (0.9689, "warmup_c16.json", {"completed": 7, "failed": 1}, "warmup"),
+        (0.9689, None, {}, None, False),
+        (0.9, None, {}, None, False),
+        (0.9689, "bench_c16.json", {"completed": 0, "failed": 32}, "measure", False),
+        (0.9689, "bench_c16.json", {"completed": 31, "failed": 1}, "measure", False),
+        (0.9689, "bench_c16.json", {"completed": 32}, "measure", False),
+        (0.9689, "warmup_c16.json", {"completed": 7, "failed": 1}, "warmup", False),
+        (0.9689, None, {}, None, True),
     ],
 )
 def test_runner_model_sanity_end_to_end_with_checked_in_policy(
@@ -1371,8 +1372,9 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
     failed_file: str | None,
     counts: dict[str, int],
     failed_phase: str | None,
+    bootstrap_810e: bool,
 ) -> None:
-    """Exercise run_model_sanity against checked-in GLM-5.3 recipe/policy and golden."""
+    """Exercise M890 golden comparison and 810E first-run baseline capture."""
     fake_proc = type("FakeProc", (), {"pid": 999999})()
     monkeypatch.setenv("GSM8K_DATASET_PATH", str(tmp_path / "gsm8k_unused"))
     monkeypatch.setattr(
@@ -1456,15 +1458,48 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
 
     monkeypatch.setattr(ppu_recipe_runner, "_run_vllm_bench", fake_bench)
 
+    recipe_path = RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"
+    policy_path = POLICY_DIR / "models" / "glm-5.3.yaml"
+    if bootstrap_810e:
+        recipe_path = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml"
+        policy_path = POLICY_DIR / "models" / "deepseek-v4-flash-810e.yaml"
+        monkeypatch.setattr(ppu_recipe_runner, "REPO_ROOT", tmp_path)
+        shutil.copytree(POLICY_DIR / "datasets", tmp_path / "tests/ppu/policy/datasets")
+        golden_rel = Path(
+            "tests/e2e/models/_golden/accuracy_deepseek_v4_int8_890p.json"
+        )
+        (tmp_path / golden_rel).parent.mkdir(parents=True)
+        shutil.copy2(ROOT / golden_rel, tmp_path / golden_rel)
+        monkeypatch.setattr(
+            ppu_recipe_runner,
+            "_extract_per_question_evalscope",
+            lambda *a, **kw: {"status": "baseline_established", "count": 1319},
+        )
+        monkeypatch.setattr(
+            ppu_recipe_runner.importlib.metadata, "version", lambda name: "1.14.1"
+        )
+
     out_dir = tmp_path / "ms_out"
     res = ppu_recipe_runner.run_model_sanity(
-        recipe_path=RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
-        policy_path=POLICY_DIR / "models" / "glm-5.3.yaml",
+        recipe_path=recipe_path,
+        policy_path=policy_path,
         results_dir=out_dir,
         parser_mode="skip",
         queue_s=1.5,
         post_ready_sleep=0,
     )
+    if bootstrap_810e:
+        assert res["status"] == "fail"
+        assert res["accuracy"]["within_band"] is False
+        assert res["accuracy"]["golden_score"] is None
+        assert res["micro_e2e_passed"] is True
+        pending = json.loads((out_dir / "gsm8k.pending-review.json").read_text())
+        assert pending["chip"] == "810e"
+        assert pending["checkpoint"] == res["hf_model_id"]
+        assert pending["dataset"]["num_expected"] == 1319
+        assert pending["serving"]["preset"] == "prefill"
+        return
+
     acc_ok = score == 0.9689
     assert res["status"] == ("pass" if acc_ok and not failed_phase else "fail")
     assert res["accuracy"]["score"] == score
@@ -1553,7 +1588,8 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
         for step in fast_wf["jobs"]["sanity"]["steps"]
         if step.get("id") == "recipe"
     )
-    assert fast_recipe["env"]["TIER"] == "fast_sanity"
+    assert fast_wf[True]["workflow_call"]["inputs"]["tier"]["default"] == "fast_sanity"
+    assert fast_recipe["env"]["TIER"] == "${{ inputs.tier }}"
     model_wf = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "_ppu-recipe-model-sanity.yaml").read_text()
     )
@@ -1580,6 +1616,11 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
         nightly_wf["jobs"]["recipe-model-sanity"]["uses"]
         == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
     )
+    night_810e = nightly_wf["jobs"]["recipe-810e"]
+    assert night_810e["uses"] == pr_wf["jobs"]["recipe-sanity"]["uses"]
+    assert night_810e["with"]["tier"] == "model_sanity"
+    assert night_810e["with"]["hardware"] == "zhenwu_810e"
+    assert "recipe-model-sanity" not in night_810e["needs"]
     script = CI_DIR / "ppu_e2e_recipe_sanity.sh"
     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
@@ -3454,10 +3495,11 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
 
     # Positive control: selecting with hardware='zhenwu_810e' returns the 810E policy
     selected_810e = ppu_e2e_select.build_recipe_matrix(
-        "", "fast_sanity", hardware="zhenwu_810e"
+        "glm-5.3-810e", "fast_sanity", hardware="zhenwu_810e"
     )["include"]
     assert [item["key"] for item in selected_810e] == ["glm-5.3-810e"]
     assert selected_810e[0]["ppu_count"] == 16
+    assert selected_810e[0]["hardware"] == "zhenwu_810e"
 
 
 def test_model_sanity_rejects_mismatched_stage_presets() -> None:
@@ -3485,6 +3527,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     assert [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries] == [
         ("default", None, "zhenwu_m890"),
         ("default", None, "zhenwu_810e"),
+        ("default", "prefill", "zhenwu_810e"),
         ("tp1", None, "zhenwu_m890"),
     ]
     no_override_bf16 = copy.deepcopy(qwen_doc)
@@ -3605,6 +3648,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         )
 
     pinned_only = copy.deepcopy(qwen_doc)
+    pinned_only.pop("presets")
     pinned_only["variants"]["default"]["hardware"] = "zhenwu_m890"
     pinned_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
     pinned_path.write_text(yaml.safe_dump(pinned_only), encoding="utf-8")
@@ -8473,7 +8517,7 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
         "accuracy_gate": {"method": "golden_band"},
         "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
     }
-    resolved = {"golden_model_key": "sample"}
+    resolved = {"golden_model_key": "sample", "hardware": "zhenwu_m890"}
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
 
     golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"

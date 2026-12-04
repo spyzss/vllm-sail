@@ -37,10 +37,15 @@ fi
     exit 2
 }
 
-[[ "${PPU_CI_DEVICE_COUNT}" =~ ^[1-8]$ ]] || {
-    echo "PPU_CI_DEVICE_COUNT must be between 1 and 8" >&2
+max_device_count=8
+if [[ "${mode}" == "recipe-sanity" && "${PPU_CI_RECIPE_HARDWARE:-}" == "zhenwu_810e" ]]; then
+    max_device_count=16
+fi
+if [[ ! "${PPU_CI_DEVICE_COUNT}" =~ ^[1-9][0-9]?$ ]] ||
+    (( PPU_CI_DEVICE_COUNT > max_device_count )); then
+    echo "PPU_CI_DEVICE_COUNT must be between 1 and ${max_device_count}" >&2
     exit 2
-}
+fi
 if [[ "${mode}" == "upstream-reuse" && "${PPU_CI_DEVICE_COUNT}" != "1" ]]; then
     echo "upstream-reuse requires exactly one M890 device" >&2
     exit 2
@@ -49,6 +54,18 @@ fi
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
     exit 2
 }
+skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
+if [[ "${skip_wheel_install}" == "true" ]]; then
+    [[ "${mode}" == "recipe-sanity" && "${TIER:-}" == "model_sanity" &&
+       "${PPU_CI_REQUIRE_PR_ARTIFACT}" == "false" &&
+       "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" =~ ^@sha256:[0-9a-f]{64}$ ]] || {
+        echo "Prebuilt Nightly requires model_sanity and a valid image digest" >&2
+        exit 2
+    }
+elif [[ "${skip_wheel_install}" != "false" ]]; then
+    echo "PPU_CI_SKIP_WHEEL_INSTALL must be true or false" >&2
+    exit 2
+fi
 
 _classify_device_var() {
     local var_name=$1 allow_wildcard=$2
@@ -210,7 +227,7 @@ cleanup_and_pack() {
         py_bin="$(command -v python3 || command -v python || true)"
         if [[ -n "${py_bin}" ]]; then
             local pack_rc=0
-            "${py_bin}" -I -B - "${artifacts_dir}" "${SAIL_K8S_ART_NONCE}" <<'PY' || pack_rc=$?
+            "${py_bin}" -I -B - "${artifacts_dir}" "${SAIL_K8S_ART_NONCE}" "${TIER:-}" <<'PY' || pack_rc=$?
 import base64
 import hashlib
 import io
@@ -221,6 +238,7 @@ import tarfile
 
 art_root = os.path.realpath(sys.argv[1])
 nonce = sys.argv[2]
+tier = sys.argv[3]
 max_log_bytes = 2 * 1024 * 1024
 max_structured_bytes = 24 * 1024 * 1024
 max_total_bytes = 32 * 1024 * 1024
@@ -232,6 +250,10 @@ for dirpath, dirs, files in os.walk(art_root, topdown=True, followlinks=False):
         d for d in sorted(dirs)
         if not os.path.islink(os.path.join(dirpath, d))
     ]
+    if tier == "model_sanity" and dirpath == os.path.join(art_root, "results"):
+        # The runner has already compiled these work directories into
+        # summary.json and the per-question baseline.
+        dirs[:] = [d for d in dirs if d not in {"evalscope", "bench"}]
     for fname in sorted(files):
         full = os.path.join(dirpath, fname)
         try:
@@ -411,9 +433,13 @@ export CUDA_VISIBLE_DEVICES="${resolved_cuda}"
 export NVIDIA_VISIBLE_DEVICES=void
 export PYTHONPYCACHEPREFIX=/tmp/pycache
 export HF_MODULES_CACHE=/tmp/hf-modules
-export WHEELS_DIR="${wheels_dir}"
+if [[ "${skip_wheel_install}" == "true" ]]; then
+    export WHEELS_DIR=""
+else
+    export WHEELS_DIR="${wheels_dir}"
+fi
 export REQUIRE_PR_ARTIFACT="${PPU_CI_REQUIRE_PR_ARTIFACT}"
-export PPU_CI_SKIP_WHEEL_INSTALL=false
+export PPU_CI_SKIP_WHEEL_INSTALL="${skip_wheel_install}"
 export EXPECTED_VLLM_COMMIT="${expected_vllm_commit}"
 export EXPECTED_SAIL_COMMIT="${expected_sail_commit}"
 export VLLM_USE_RUST_FRONTEND=0
@@ -454,6 +480,18 @@ case "${mode}" in
         : "${MODEL_ID:?MODEL_ID is required for recipe-sanity}"
         : "${RECIPE_PATH:?RECIPE_PATH is required for recipe-sanity}"
         : "${POLICY_PATH:?POLICY_PATH is required for recipe-sanity}"
+        if [[ -n "${PPU_CI_RECIPE_HARDWARE:-}" ]]; then
+            python -I -B - "${PPU_CI_RECIPE_HARDWARE}" <<'PY'
+import sys
+
+import torch
+
+expected = {"zhenwu_m890": (8, 9), "zhenwu_810e": (8, 0)}[sys.argv[1]]
+actual = [torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())]
+if not actual or any(capability != expected for capability in actual):
+    raise SystemExit(f"Expected {sys.argv[1]} capability {expected}, got {actual}")
+PY
+        fi
         export HF_HOME="${PPU_CI_HF_HOME:-/nas_aisw/datasets/hf_cache}"
         dg_cache_root="${PPU_CI_DG_CACHE_DIR:-/nas_aisw/vllmci_dgcache}"
         [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
@@ -465,6 +503,13 @@ case "${mode}" in
         export PPU_RECIPE_SOURCE_SHA="${PPU_CI_SOURCE_SHA}"
         export PPU_CI_DEVICE_COUNT
         export TIER="${TIER:-fast_sanity}"
+        if [[ "${TIER}" == "model_sanity" ]]; then
+            export GSM8K_DATASET_PATH="/nas_aisw/datasets/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+            [[ -d "${GSM8K_DATASET_PATH}" ]] || {
+                echo "GSM8K dataset is missing from the runner mount" >&2
+                exit 2
+            }
+        fi
         export VARIANT="${VARIANT:-}"
         export PRESET="${PRESET:-}"
         export LAYER_MODE="${LAYER_MODE:-auto}"

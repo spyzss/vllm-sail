@@ -95,6 +95,7 @@ jobs:
       upstream_reuse: ${{ steps.reuse.outputs.supported }}
       recipe_sanity: ${{ steps.recipe.outputs.supported }}
       recipe_matrix: ${{ steps.recipe_matrix.outputs.recipe_matrix }}
+      recipe_lanes: ${{ steps.recipe_matrix.outputs.recipe_lanes }}
       recipe_allow_empty: ${{ steps.recipe_matrix.outputs.allow_empty }}
       ready_epoch: ${{ steps.ready.outputs.ready_epoch }}
     steps:
@@ -247,7 +248,7 @@ jobs:
             "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML
             py_bin="$venv_dir/bin/python"
           fi
-          matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
+          matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --hardware all --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
             echo "Invalid recipe_matrix output from selector" >&2
             exit 1
@@ -256,8 +257,24 @@ jobs:
             echo "Empty recipe_matrix is only permitted for model-asset-only PRs when run_all_tests is false" >&2
             exit 1
           fi
-          printf '%s\n' "$matrix_line" >> "$GITHUB_OUTPUT"
-          printf 'allow_empty=%s\n' "$allow_empty" >> "$GITHUB_OUTPUT"
+          "$py_bin" -I - "${matrix_line#recipe_matrix=}" "$allow_empty" >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+
+          matrix, allow_empty = sys.argv[1:]
+          rows = json.loads(matrix)["include"]
+          by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
+          for row in rows:
+              by_hardware[row["hardware"]].append(row)
+          lanes = [
+              {"hardware": hardware, "models": json.dumps({"include": models}, separators=(",", ":"))}
+              for hardware, models in by_hardware.items()
+              if models
+          ]
+          print("recipe_lanes=" + json.dumps({"include": lanes}, separators=(",", ":")))
+          print("recipe_matrix=" + matrix)
+          print("allow_empty=" + allow_empty)
+          PY
 
       - name: Record runtime preflight completion
         id: ready
@@ -360,7 +377,7 @@ jobs:
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
 
   recipe-sanity:
-    name: PPU recipe fast sanity
+    name: PPU recipe fast sanity (${{ matrix.hardware }})
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
@@ -378,6 +395,9 @@ jobs:
       (needs.build.result == 'skipped' &&
       (inputs.existing_build_run_id || '') != '' &&
       (inputs.wheel_source_sha || '') != '')) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.runtime-image.outputs.recipe_lanes || '{"include":[]}') }}
     permissions:
       contents: read
       actions: read
@@ -387,7 +407,8 @@ jobs:
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
-      recipe_matrix: ${{ needs.runtime-image.outputs.recipe_matrix || '' }}
+      hardware: ${{ matrix.hardware }}
+      recipe_matrix: ${{ matrix.models }}
       ready_epoch: ${{ needs.build.outputs.ready_epoch || needs.runtime-image.outputs.ready_epoch || '' }}
 
   upstream-reuse:

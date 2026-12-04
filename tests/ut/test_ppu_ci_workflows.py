@@ -425,6 +425,7 @@ def test_pr_pipeline_structure():
         "upstream_reuse": "${{ steps.reuse.outputs.supported }}",
         "recipe_sanity": "${{ steps.recipe.outputs.supported }}",
         "recipe_matrix": "${{ steps.recipe_matrix.outputs.recipe_matrix }}",
+        "recipe_lanes": "${{ steps.recipe_matrix.outputs.recipe_lanes }}",
         "recipe_allow_empty": "${{ steps.recipe_matrix.outputs.allow_empty }}",
         "ready_epoch": "${{ steps.ready.outputs.ready_epoch }}",
     }
@@ -471,7 +472,11 @@ def test_pr_pipeline_structure():
     for job_id, name, target in (
         ("pin-unit-tests", "PPU pin UT", "_ppu-pin-ut.yaml"),
         ("model-tests", "PPU model tests", "_ppu-model-tests.yaml"),
-        ("recipe-sanity", "PPU recipe fast sanity", "_ppu-recipe-fast-sanity.yaml"),
+        (
+            "recipe-sanity",
+            "PPU recipe fast sanity (${{ matrix.hardware }})",
+            "_ppu-recipe-fast-sanity.yaml",
+        ),
         ("upstream-reuse", "PPU upstream reuse", "_ppu-upstream-reuse.yaml"),
     ):
         job = jobs[job_id]
@@ -490,7 +495,8 @@ def test_pr_pipeline_structure():
         if job_id == "recipe-sanity":
             expected_with.update(
                 {
-                    "recipe_matrix": "${{ needs.runtime-image.outputs.recipe_matrix || '' }}",
+                    "hardware": "${{ matrix.hardware }}",
+                    "recipe_matrix": "${{ matrix.models }}",
                     "ready_epoch": "${{ needs.build.outputs.ready_epoch || needs.runtime-image.outputs.ready_epoch || '' }}",
                 }
             )
@@ -1835,6 +1841,7 @@ def test_recipe_model_sanity_has_one_scheduled_entry():
             None,
             "unknown recipe policy key",
         ),
+        ("workflow_dispatch", "recipe:deepseek-v4-flash-810e", "true", [], None, ""),
     ],
 )
 def test_accuracy_nightly_routes_selected_models(
@@ -1890,6 +1897,7 @@ def test_accuracy_nightly_routes_selected_models(
     assert result.returncode == 0, result.stderr
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     legacy_matrix = values.get("matrix", "")
+    matrix_810e = values.get("recipe_810e_matrix", "")
     context = {
         "github.repository": "vllm-project/vllm-sail",
         "github.ref": "refs/heads/main",
@@ -1903,6 +1911,7 @@ def test_accuracy_nightly_routes_selected_models(
         "needs.select.outputs.run_recipe": values.get("run_recipe", "false"),
         "needs.select.outputs.run_light_perf": values.get("run_light_perf", ""),
         "needs.select.outputs.matrix": legacy_matrix,
+        "needs.select.outputs.recipe_810e_matrix": matrix_810e,
     }
     context.update(
         {
@@ -1936,6 +1945,15 @@ def test_accuracy_nightly_routes_selected_models(
     assert bool(expression(recipe["if"], context)) == (recipe_slugs is not None)
     assert recipe["with"]["models"] == "${{ needs.select.outputs.recipe_models }}"
     assert values.get("recipe_models", "") == (recipe_slugs or "")
+    expected_810e = []
+    if recipe_slugs == "":
+        expected_810e = ["deepseek-v4-flash-810e", "qwen3.8-27b-810e"]
+    elif models == "recipe:deepseek-v4-flash-810e":
+        expected_810e = ["deepseek-v4-flash-810e"]
+    selected_810e = json.loads(matrix_810e or '{"include":[]}').get("include")
+    assert [entry["key"] for entry in selected_810e] == expected_810e
+    assert all(entry["hardware"] == "zhenwu_810e" for entry in selected_810e)
+    assert bool(expression(jobs["recipe-810e"]["if"], context)) == bool(expected_810e)
 
 
 @pytest.mark.parametrize(
@@ -2690,6 +2708,14 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "",
     }
     assert expression(group_expr, branch_same_name_ctx) == "accuracy-nightly-dev-v1.0.0"
+    release_ctx = {
+        **dev_ctx,
+        "github.ref": "refs/heads/releases/v0.35.0",
+        "github.ref_name": "releases/v0.35.0",
+    }
+    assert (
+        expression(group_expr, release_ctx) == "accuracy-nightly-dev-releases/v0.35.0"
+    )
     tag_ctx = {
         "github.event_name": "workflow_dispatch",
         "github.ref_type": "tag",
@@ -2916,7 +2942,7 @@ def test_recipe_retention_and_publication(
             == "light_perf"
         )
     else:
-        assert retain["env"]["TIER"] == tier
+        assert expression(retain["env"]["TIER"], {"inputs.tier": tier}) == tier
     assert all(
         "PPU_CI_PRIVATE_RESULTS_ROOT" not in step.get("env", {}) for step in steps
     )
@@ -2992,7 +3018,9 @@ def test_recipe_retention_and_publication(
     if leaf_name == "_ppu-recipe-fast-sanity.yaml":
         assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
         assert runtime["with"]["namespace"] == "ppu-sched"
-        assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
+        board = runtime["with"]["node_selector"].removeprefix("board-type=")
+        assert expression(board, {"inputs.hardware": "zhenwu_m890"}) == "ZW-M890P"
+        assert expression(board, {"inputs.hardware": "zhenwu_810e"}) == "OAM-810E"
         assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
         collect = next(
             step
@@ -4236,7 +4264,13 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     py_shim.chmod(0o755)
 
     output = tmp_path / "github-output"
-    valid = 'recipe_matrix={"include":[{"key":"glm-5.3"}]}\n'
+    rows = [
+        {"key": "glm-5.3", "hardware": "zhenwu_m890"},
+        {"key": "deepseek-v4-flash-810e", "hardware": "zhenwu_810e"},
+    ]
+    valid = (
+        "recipe_matrix=" + json.dumps({"include": rows}, separators=(",", ":")) + "\n"
+    )
     res = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", step["run"]],
         env={
@@ -4251,12 +4285,21 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         text=True,
     )
     assert res.returncode == 0, res.stderr
-    assert output.read_text() == valid + "allow_empty=false\n"
+    assignments = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert assignments["recipe_matrix"] == valid.strip().split("=", 1)[1]
+    assert assignments["allow_empty"] == "false"
+    lanes = json.loads(assignments["recipe_lanes"])["include"]
+    assert [lane["hardware"] for lane in lanes] == [row["hardware"] for row in rows]
+    assert [json.loads(lane["models"])["include"] for lane in lanes] == [
+        [row] for row in rows
+    ]
     argv = json.loads(args_file.read_text())
-    assert argv[:5] == [
+    assert argv[:7] == [
         "--recipes",
         "",
         "fast_sanity",
+        "--hardware",
+        "all",
         "--repo-root",
         str(src_dir.resolve()),
     ]
@@ -4284,13 +4327,15 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         assert not bad_out.exists()
 
 
-def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way_parallel(
+def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
     tmp_path,
 ):
     fast = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]
     prepare = fast["prepare"]
     sanity = fast["sanity"]
-    assert sanity["strategy"]["max-parallel"] == 2
+    parallel = sanity["strategy"]["max-parallel"]
+    assert expression(parallel, {"inputs.hardware": "zhenwu_810e"}) == 2
+    assert expression(parallel, {"inputs.hardware": "zhenwu_m890"}) == 6
     assert (
         sanity["strategy"]["matrix"]["model"]
         == "${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{\"include\":[]}').include }}"
@@ -4305,11 +4350,11 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
     assert bool(expression(prepare["if"], pr_preflight_ctx)) is False
     assert bool(expression(sanity["if"], pr_preflight_ctx)) is True
 
-    # Manual dispatch (pr_mode=False) still runs prepare and refuses foreign wheel runs.
+    # Nightly supplies its prepared matrix. Standalone dispatch resolves one.
     manual_ctx = {
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
         "inputs.pr_mode": False,
-        "inputs.recipe_matrix": '{"include":[{"key":"glm-5.3"}]}',
+        "inputs.recipe_matrix": "",
         "needs.prepare.result": "skipped",
     }
     assert bool(expression(prepare["if"], manual_ctx)) is True
@@ -4330,6 +4375,9 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
             env={
                 **os.environ,
                 "PR_MODE": pr_mode,
+                "HARDWARE": "zhenwu_m890",
+                "TIER": "fast_sanity",
+                "SKIP_WHEEL_BUILD": "false",
                 "BUILD_RUN_ID": build_run,
                 "GITHUB_RUN_ID": "101",
                 "GITHUB_RUN_ATTEMPT": "1",
@@ -4749,7 +4797,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         "    for i, a in enumerate(sys.argv[4:]):\n"
         "        if a == '--changed-files-file' and i + 1 < len(sys.argv[4:]):\n"
         f"            open({str(mounted_file)!r}, 'w').write(pathlib.Path(sys.argv[4:][i + 1]).read_text())\n"
-        '    sys.stdout.write(os.environ.get(\'MOCK_MATRIX\', \'recipe_matrix={"include":[{"key":"glm-5.3"}]}\\n\'))\n'
+        '    sys.stdout.write(os.environ.get(\'MOCK_MATRIX\', \'recipe_matrix={"include":[{"key":"glm-5.3","hardware":"zhenwu_m890"}]}\\n\'))\n'
         "elif sys.argv[1:4] == ['-I', '-c', 'import yaml']:\n"
         "    pass\n"
         "else:\n"
@@ -4776,6 +4824,8 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         "--recipes",
         "",
         "fast_sanity",
+        "--hardware",
+        "all",
         "--repo-root",
         str(src_dir.resolve()),
         "--pr-default",
@@ -5258,14 +5308,22 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         with_cfg = cluster_step["with"]
         assert with_cfg["namespace"] == "ppu-sched"
         assert with_cfg["nnodes"] == 0
-        assert with_cfg["node_selector"] == "board-type=ZW-M890P"
+        if mode == "recipe-sanity":
+            board = with_cfg["node_selector"].removeprefix("board-type=")
+            assert expression(board, {"inputs.hardware": "zhenwu_m890"}) == "ZW-M890P"
+            assert expression(board, {"inputs.hardware": "zhenwu_810e"}) == "OAM-810E"
+            for tier in ("fast_sanity", "model_sanity"):
+                for key in ("timeout_minutes", "execution_timeout_minutes"):
+                    assert expression(with_cfg[key], {"inputs.tier": tier}) > 0
+        else:
+            assert with_cfg["node_selector"] == "board-type=ZW-M890P"
+            assert int(with_cfg["timeout_minutes"]) > 0
+            assert int(with_cfg["execution_timeout_minutes"]) > 0
         assert with_cfg["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
         assert with_cfg["default_nas_mounts"] == "none"
         assert with_cfg.get("host_volumes") == expected_vols
         assert with_cfg["source_dir"] == "/workspace/staged"
         assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
-        assert int(with_cfg["timeout_minutes"]) > 0
-        assert int(with_cfg["execution_timeout_minutes"]) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]

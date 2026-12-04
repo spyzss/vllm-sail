@@ -21,6 +21,20 @@ on:
         description: Comma-separated recipe policy slugs (blank = all)
         type: string
         default: ""
+      hardware:
+        description: Hardware target for the recipe matrix
+        type: string
+        default: zhenwu_m890
+      tier:
+        type: string
+        default: fast_sanity
+      image_digest:
+        description: Optional immutable Nightly runtime image digest
+        type: string
+        default: ""
+      skip_wheel_build:
+        type: boolean
+        default: false
       recipe_matrix:
         description: Pre-resolved recipe matrix JSON from runtime preflight (blank resolves in prepare)
         type: string
@@ -40,7 +54,7 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: recipe-fast-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id }}-${{ inputs.models }}
+  group: recipe-k8s-${{ github.ref }}-${{ github.run_id }}-${{ inputs.hardware }}-${{ inputs.tier }}-${{ inputs.models }}
   cancel-in-progress: false
 
 jobs:
@@ -48,7 +62,7 @@ jobs:
     name: Resolve fast sanity matrix
     if: >-
       ${{ (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
-      (!inputs.pr_mode || (inputs.recipe_matrix || '') == '') }}
+      (inputs.recipe_matrix || '') == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -78,7 +92,8 @@ jobs:
         id: select
         env:
           MODELS: ${{ inputs.models }}
-          TIER: fast_sanity
+          HARDWARE: ${{ inputs.hardware }}
+          TIER: ${{ inputs.tier }}
           PR_MODE: ${{ inputs.pr_mode }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: |
@@ -88,6 +103,11 @@ jobs:
             test "$BUILD_RUN_ID" = "$GITHUB_RUN_ID"
           fi
           extra_args=()
+          if grep -Fq -- '--hardware' scripts/ci/ppu_e2e_select.py; then
+            extra_args+=(--hardware "${HARDWARE:-zhenwu_m890}")
+          else
+            test "${HARDWARE:-zhenwu_m890}" = zhenwu_m890
+          fi
           if [[ "$PR_MODE" != true && -z "${MODELS}" ]] &&
              grep -Fq -- '--include-all' scripts/ci/ppu_e2e_select.py; then
             extra_args+=(--include-all)
@@ -99,21 +119,21 @@ jobs:
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
   sanity:
-    name: Fast sanity ${{ matrix.model.key }}
+    name: ${{ inputs.tier == 'model_sanity' && 'Model sanity & micro-E2E' || 'Fast sanity' }} ${{ matrix.model.key }}
     needs: prepare
     if: >-
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       (needs.prepare.result == 'success' ||
-      (inputs.pr_mode && needs.prepare.result == 'skipped' && (inputs.recipe_matrix || '') != '')) &&
+      (needs.prepare.result == 'skipped' && (inputs.recipe_matrix || '') != '')) &&
       (inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}') != '{"include":[]}' }}
     runs-on: sail-cluster
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.tier == 'model_sanity' && 120 || 60 }}
     container:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 2 || 6 }}
       matrix:
         model: ${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}').include }}
     defaults:
@@ -126,8 +146,18 @@ jobs:
           READY_EPOCH: ${{ inputs.ready_epoch || needs.prepare.outputs.ready_epoch }}
           PR_MODE: ${{ inputs.pr_mode }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
+          TIER: ${{ inputs.tier }}
+          HARDWARE: ${{ inputs.hardware }}
         run: |
-          if [[ "$PR_MODE" != true ]]; then
+          case "${HARDWARE}" in zhenwu_m890|zhenwu_810e) ;; *) exit 2 ;; esac
+          case "${TIER}" in fast_sanity|model_sanity) ;; *) exit 2 ;; esac
+          if [[ "$PR_MODE" == true ]]; then
+            test "$TIER" = fast_sanity
+            test "$SKIP_WHEEL_BUILD" = false
+          elif [[ "$SKIP_WHEEL_BUILD" == true ]]; then
+            test -z "$BUILD_RUN_ID"
+          else
             test "$BUILD_RUN_ID" = "$GITHUB_RUN_ID"
           fi
           now_epoch="$(date +%s)"
@@ -252,6 +282,7 @@ jobs:
           echo "candidate=${candidate}" >> "$GITHUB_OUTPUT"
 
       - name: Download CI-built wheels
+        if: '!inputs.skip_wheel_build'
         uses: actions/download-artifact@v4
         with:
           name: ppu-wheels-${{ inputs.build_run_id }}
@@ -265,6 +296,8 @@ jobs:
         uses: actions/github-script@v7
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NIGHTLY_IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
         with:
           retries: 3
           script: |
@@ -292,7 +325,7 @@ jobs:
             if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
-            const image = parsed.runtime_image;
+            let image = parsed.runtime_image;
             const validHost = (hostPort) => {
               let host = hostPort;
               let hasPort = false;
@@ -328,10 +361,24 @@ jobs:
             if (!ok) {
               throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
             }
+            const digest = process.env.NIGHTLY_IMAGE_DIGEST || '';
+            if (digest) {
+              if (!/^sha256:[0-9a-f]{64}$/.test(digest)) {
+                throw new Error('Invalid Nightly runtime image digest');
+              }
+              image = image.includes('@')
+                ? image.split('@', 1)[0] + '@' + digest
+                : image.slice(0, image.lastIndexOf(':')) + '@' + digest;
+            }
+            const pinnedDigest = image.includes('@') ? '@' + image.split('@')[1] : '';
+            if (process.env.SKIP_WHEEL_BUILD === 'true' && !pinnedDigest) {
+              throw new Error('Prebuilt Nightly requires a digest-pinned runtime image');
+            }
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
+            core.setOutput('digest', pinnedDigest);
 
-      - name: Run recipe fast sanity on K8s PPU cluster
+      - name: Run recipe sanity on K8s PPU cluster
         id: recipe
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
         env:
@@ -341,6 +388,9 @@ jobs:
           SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
           PPU_CI_DEVICE_COUNT: ${{ matrix.model.ppu_count }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
+          PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.expected }}
@@ -348,16 +398,16 @@ jobs:
           MODEL_ID: ${{ matrix.model.model_id }}
           RECIPE_PATH: ${{ matrix.model.recipe_path }}
           POLICY_PATH: ${{ matrix.model.policy_path }}
-          TIER: fast_sanity
+          TIER: ${{ inputs.tier }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: ${{ matrix.model.ppu_count }}
-          node_selector: board-type=ZW-M890P
+          node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: 60
-          execution_timeout_minutes: 45
+          timeout_minutes: ${{ inputs.tier == 'model_sanity' && 25 || 15 }}
+          execution_timeout_minutes: ${{ inputs.tier == 'model_sanity' && 85 || 35 }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
@@ -411,7 +461,8 @@ jobs:
           ALLOW_RE = re.compile(
               r"^(results/summary\.json|provenance\.json|recipe-phase\.txt|"
               r"runtime-image-id\.txt|runtime-image-digest\.txt|runtime-fingerprint\.json|"
-              r"results/gsm8k_per_question\.jsonl|results/vllm_serve_fast_2l\.log|"
+              r"results/gsm8k_per_question\.jsonl|results/gsm8k\.pending-review\.json|"
+              r"results/vllm_serve_fast_2l\.log|"
               r"results/vllm_serve_fast_full\.log|results/vllm_serve_model_sanity\.log)$"
           )
           REQUIRED = {"results/summary.json", "provenance.json"}
@@ -733,7 +784,7 @@ jobs:
           PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
-          TIER: fast_sanity
+          TIER: ${{ inputs.tier }}
           MODEL_KEY: ${{ matrix.model.key }}
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
         run: |
@@ -751,7 +802,8 @@ jobs:
           PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
-          TIER: fast_sanity
+          TIER: ${{ inputs.tier }}
+          MODEL_KEY: ${{ matrix.model.key }}
           CLUSTER_QUEUE_S: ${{ steps.recipe.outputs.queue_duration_seconds }}
         run: |
           collect_outcome="${COLLECT_OUTCOME:-success}"
@@ -786,17 +838,20 @@ jobs:
           from pathlib import Path
 
           source = Path(os.environ["PRIVATE_DIR"]) / "results" / "summary.json"
-          timings = {}
+          private = {}
           try:
               if stat.S_ISDIR(source.parent.lstat().st_mode):
                   info = source.lstat()
                   if stat.S_ISREG(info.st_mode) and info.st_size <= 1024 * 1024:
-                      private = json.loads(source.read_text(encoding="utf-8"))
-                      if isinstance(private, dict) and isinstance(private.get("timings"), dict):
-                          timings = private["timings"]
+                      data = json.loads(source.read_text(encoding="utf-8"))
+                      if isinstance(data, dict):
+                          private = data
           except (OSError, ValueError, RecursionError):
               pass
           keys = ("queue_s", "cold_start_s", "eval_s", "bench_s", "nonstream_s", "stream_s")
+          timings = private.get("timings")
+          if not isinstance(timings, dict):
+              timings = {}
           public_timings = {}
           for key in keys:
               value = timings.get(key)
@@ -821,6 +876,31 @@ jobs:
               "failure_reason": sys.argv[3],
               "timings": public_timings,
           }
+          if os.environ.get("TIER") == "model_sanity":
+              accuracy = private.get("accuracy")
+              if not isinstance(accuracy, dict):
+                  accuracy = {}
+
+              def number(key, low, high):
+                  value = accuracy.get(key)
+                  return value if type(value) in (int, float) and low <= value <= high else None
+
+              def verdict(value):
+                  return {True: "pass", False: "fail"}[value] if type(value) is bool else "not_available"
+
+              public.update(
+                  model_key=os.environ["MODEL_KEY"],
+                  micro_e2e=verdict(private.get("micro_e2e_passed")),
+                  gsm8k={
+                      "score": number("score", 0, 1),
+                      "evaluated_samples": number("num", 0, 1319),
+                      "expected_samples": number("expected_num", 0, 1319),
+                      "golden_score": number("golden_score", 0, 1),
+                      "minimum_score": number("minimum_score", -1, 2),
+                      "maximum_score": number("maximum_score", -1, 2),
+                      "gate": verdict(accuracy.get("within_band")),
+                  },
+              )
           (Path(os.environ["PUBLIC_DIR"]) / "summary.json").write_text(
               json.dumps(public, allow_nan=False) + "\n", encoding="utf-8"
           )
@@ -834,7 +914,7 @@ jobs:
         if: always() && steps.publish.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-recipe-fast_sanity-${{ matrix.model.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ppu-recipe-${{ inputs.tier }}-${{ matrix.model.key }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.runtime.outputs.public }}/summary.json
           if-no-files-found: error
           retention-days: 14

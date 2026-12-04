@@ -15,6 +15,7 @@ OPTIONAL_FILES = (
     "runtime-image-digest.txt",
     "runtime-fingerprint.json",
     "results/gsm8k_per_question.jsonl",
+    "results/gsm8k.pending-review.json",
     "results/vllm_serve_fast_2l.log",
     "results/vllm_serve_fast_full.log",
     "results/vllm_serve_model_sanity.log",
