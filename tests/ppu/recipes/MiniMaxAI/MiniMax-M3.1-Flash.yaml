@@ -85,6 +85,8 @@ variants:
     extra_args:
       - --kv-cache-dtype
       - bfloat16
+      - --gpu-memory-utilization
+      - "0.95"
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
@@ -95,7 +97,9 @@ presets:
     select:
       features:
         spec_decoding: false
-    args: []
+    args:
+      - --gpu-memory-utilization
+      - "0.9"
   decode:
     remove_args:
       - --tensor-parallel-size
@@ -113,11 +117,88 @@ presets:
       - "1024"
     env:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  pd_prefill:
+    topology:
+      kind: pd_disagg
+      nodes: 1
+      devices_per_node: 8
+      role: prefill
+    remove_args:
+      - --tensor-parallel-size
+      - --moe-backend
+    select:
+      features:
+        spec_decoding: true
+    args:
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --disable-hybrid-kv-cache-manager
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"{ib_devices}"}}'
+    env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+      VLLM_HOST_IP: "{kv_ip}"
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    json_args:
+      --speculative-config:
+        attention_backend: FLASH_ATTN
+        kv_cache_dtype: fp8
+    variant_overrides:
+      w8a8_int8:
+        json_args:
+          --speculative-config:
+            kv_cache_dtype: bfloat16
+  pd_decode:
+    topology:
+      kind: pd_disagg
+      nodes: 1
+      devices_per_node: 8
+      role: decode
+    remove_args:
+      - --tensor-parallel-size
+      - --moe-backend
+    select:
+      features:
+        spec_decoding: true
+    args:
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --disable-hybrid-kv-cache-manager
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"{ib_devices}"}}'
+    env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+      VLLM_HOST_IP: "{kv_ip}"
+      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    json_args:
+      --speculative-config:
+        attention_backend: FLASH_ATTN
+        kv_cache_dtype: fp8
+    variant_overrides:
+      w8a8_int8:
+        json_args:
+          --speculative-config:
+            kv_cache_dtype: bfloat16
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
   FP8 baseline (TP8 + EP8 with DeepGEMM MegaMoE, FP8 KV cache, block size 128,
-  16K context window, and MiniMax M3 tool-call/reasoning parsers). Static catalog
-  entries add standard prefill/decode slots and the 8-card Zhenwu 810E w8a8_int8
-  variant. Prefix caching is controlled by the test policy.
+  16K context window, and MiniMax M3 tool-call/reasoning parsers). Catalog slots
+  cover prefill, decode (DP8 + EP8 with DSpark) and paired Mooncake
+  pd_prefill/pd_decode, for both M890 FP8 and the 8-card Zhenwu 810E w8a8_int8
+  variant. Both PD roles disable the hybrid KV cache manager because DSpark
+  draft layers use a sliding-window cache whose per-block transfer size the
+  hybrid manager miscomputes. Memory utilization is 0.95 for 810E decode/PD and
+  0.9 elsewhere. PD draft attention uses FLASH_ATTN with FP8 KV cache on
+  M890 and bfloat16 KV cache on 810E. Prefix caching is controlled by the
+  test policy.

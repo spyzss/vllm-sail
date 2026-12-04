@@ -65,7 +65,6 @@ variants:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       VLLM_ENGINE_READY_TIMEOUT_S: "60000"
-      VLLM_USE_V2_MODEL_RUNNER: "0"
   w4a8_int8:
     precision: w4a8_int8
     hardware: zhenwu_810e

@@ -144,18 +144,26 @@ presets:
     tp: 8
     select:
       features:
-        spec_decoding: false
+        spec_decoding: true
     args:
       - --gpu-memory-utilization
-      - "0.85"
+      - "0.9"
       - --kv-transfer-config
       - '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"{ib_devices}"}}'
     env:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       MC_NUM_QP_PER_EP: "4"
       MOONCAKE_PROTOCOL: rdma
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       VLLM_HOST_IP: "{kv_ip}"
       VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+    variant_overrides:
+      default:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
+          - --block-size
+          - "256"
   pd_decode:
     hardware: zhenwu_m890
     topology:
@@ -163,33 +171,40 @@ presets:
       nodes: 1
       devices_per_node: 8
       role: decode
-    remove_args:
-      - --tensor-parallel-size
+    tp: 8
     select:
       features:
         spec_decoding: true
     args:
       - --data-parallel-size
-      - "8"
+      - "1"
       - --enable-expert-parallel
       - --all2all-backend
       - deepep_low_latency
       - --gpu-memory-utilization
-      - "0.85"
+      - "0.9"
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - --kv-transfer-config
       - '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"{ib_devices}"}}'
     env:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       MC_NUM_QP_PER_EP: "4"
       MOONCAKE_PROTOCOL: rdma
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       VLLM_HOST_IP: "{kv_ip}"
+    variant_overrides:
+      default:
+        args:
+          - --block-size
+          - "256"
 notes: >-
   Reference #0 full-scenario serving recipe for zai-org/GLM-5.3 on Zhenwu M890
   (default mxfp4 requires a provisioned local checkpoint asset or authenticated
   Hugging Face Hub access; upstream native fp8 zai-org/GLM-5.3 is publicly
   accessible), covering prefill (TP4/TP8 without MTP), single-node decode (TP8
   with MTP), 4-node DP32+EP decode_ep, and paired Mooncake
-  pd_prefill/pd_decode disaggregation presets. Tool-call and reasoning parsers
-  are unified on glm47, memory utilization is cleaned to 0.9 (with 0.95
-  hardware override ready for Zhenwu 810E once public INT8 checkpoints are
-  released), and prefix caching is policy-owned.
+  pd_prefill/pd_decode disaggregation presets. PD decode keeps TP8 with DP1+EP8
+  rather than DP8+EP8, which measured 10.3% slower. Tool-call and reasoning
+  parsers are unified on glm47. MXFP4 PD uses block size 256 on both roles and
+  memory utilization 0.95 on prefill. Prefix caching is policy-owned.

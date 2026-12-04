@@ -4767,13 +4767,13 @@ def test_vllm_dp_env_fallback_crossnode_tp_and_hybrid_headless_contract(
 
     # Conflicting recipe VLLM_DP_SIZE alongside CLI --data-parallel-size > 1 fails closed
     conflict_dp = copy.deepcopy(glm_orig)
-    conflict_dp["presets"]["pd_decode"]["env"] = {
-        **conflict_dp["presets"]["pd_decode"]["env"],
+    conflict_dp["presets"]["decode_ep"]["env"] = {
+        **conflict_dp["presets"]["decode_ep"]["env"],
         "VLLM_DP_SIZE": "2",
     }
     with pytest.raises(
         ppu_recipe.ValidationError,
-        match=r"recipe env VLLM_DP_SIZE \(2\) conflicts with --data-parallel-size \(8\)",
+        match=r"recipe env VLLM_DP_SIZE \(2\) conflicts with --data-parallel-size \(32\)",
     ):
         ppu_recipe.validate_serving_recipe_structure(
             conflict_dp, context="conflict_env_dp"
