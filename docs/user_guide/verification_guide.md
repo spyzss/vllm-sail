@@ -205,6 +205,20 @@ local CPU run nor a deferred device establishes M890 or 810E correctness.
 Sources without `scripts/ci/ppu_upstream_reuse.sh`, such as release branches
 cut before this lane, skip M890 reuse and the PPU CI gate accepts that skip.
 
+### Run the extended offline reuse suite
+
+In GitHub Actions, open **PPU debug** and choose **Run workflow**. Select the
+branch to test, set `target` to `upstream-reuse`, and enter the wheel build's
+run ID and the SAIL commit from its wheel manifest. Set `reuse_scope` to
+`whole` to run every test in the qualified files, `partial` to run the
+qualified functions and parameter variants in mixed files, or `all` to run
+both selections. Each shard uses one M890 with Docker networking disabled
+and the model cache mounted read-only.
+
+For a focused attention-backend check, select `partial` and enter
+`tests/kernels/attention/test_attention_selector.py` in `candidate_files`.
+Leave that field empty to run the entire selected scope.
+
 ## 3. Run device correctness tests
 
 In the PPU environment, install `requirements/dev.txt`. Use an editable native

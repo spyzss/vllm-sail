@@ -16,7 +16,7 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf]
+        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf, upstream-reuse]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
@@ -27,6 +27,17 @@ on:
         description: Comma-separated accuracy model catalog keys
         required: false
         default: deepseek-v4-mxfp4
+        type: string
+      reuse_scope:
+        description: Upstream reuse selection (whole files, passing cases in mixed files, or both)
+        type: choice
+        options: [whole, partial, all]
+        default: all
+      candidate_files:
+        description: Optional comma-separated upstream file paths within the selected reuse scope
+        type: string
+      candidate_deps_run_id:
+        description: Optional earlier offline reuse run supplying the pinned pytest plugin
         type: string
 
 permissions:
@@ -84,3 +95,147 @@ jobs:
       pr_mode: false
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
+
+  prepare-reuse:
+    name: Prepare offline upstream reuse
+    if: inputs.target == 'upstream-reuse'
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      pin: ${{ steps.plan.outputs.pin }}
+      image: ${{ steps.plan.outputs.runtime_image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Resolve the upstream revision, runtime image and shards
+        id: plan
+        env:
+          REUSE_SCOPE: ${{ inputs.reuse_scope }}
+          REUSE_FILES: ${{ inputs.candidate_files }}
+        run: |
+          python3 -I scripts/ci/ppu_ci_images.py --github-output "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path("tests/upstream_reuse/offline")
+          pin = Path(".github/vllm-main-verified.commit").read_text().strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", pin):
+              raise SystemExit("Invalid upstream revision")
+          scope = os.environ["REUSE_SCOPE"]
+          scopes = {"whole": ["whole"], "partial": ["partial"], "all": ["whole", "partial"]}[scope]
+          modules = set()
+          for group in scopes:
+              manifest = json.loads((root / f"{group}_files.json").read_text())
+              if manifest["upstream_sha"] != pin or modules.intersection(manifest["modules"]):
+                  raise SystemExit("Expected disjoint reuse manifests at the upstream revision")
+              modules.update(manifest["modules"])
+          shards = min(len(modules), 24 * len(scopes))
+          if selected := os.environ["REUSE_FILES"].strip():
+              paths = [name.strip() for name in selected.split(",")]
+              if len(set(paths)) != len(paths) or set(paths) - modules:
+                  raise SystemExit("Recheck paths must be distinct modules in the selected scope")
+              shards = 1
+          print(f"pin={pin}")
+          print("shards=" + json.dumps(list(range(1, shards + 1))))
+          PY
+      - name: Stage the hash-locked pytest plugin
+        if: inputs.candidate_deps_run_id == ''
+        run: >-
+          python3 -m pip download --disable-pip-version-check
+          --index-url https://pypi.org/simple --no-deps --only-binary=:all:
+          --require-hashes -r tests/upstream_reuse/offline/requirements.txt
+          --dest "${RUNNER_TEMP}/reuse-test-deps"
+      - uses: actions/upload-artifact@v4
+        if: inputs.candidate_deps_run_id == ''
+        with:
+          name: ppu-whole-file-deps-${{ github.run_id }}
+          path: ${{ runner.temp }}/reuse-test-deps/*.whl
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  offline-reuse:
+    name: Offline upstream reuse (${{ inputs.reuse_scope }}, shard ${{ matrix.shard }})
+    needs: prepare-reuse
+    if: inputs.target == 'upstream-reuse'
+    runs-on: 8-ppu-m890p
+    timeout-minutes: 185
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.prepare-reuse.outputs.shards) }}
+    env:
+      GIT_CONFIG_NOSYSTEM: "1"
+    steps:
+      - name: Create private directories for this shard
+        id: dirs
+        shell: bash
+        run: |
+          test "$ACTIONS_CACHE_MODE" = none
+          dir="$(mktemp -d "${GITHUB_WORKSPACE}/ppu-offline.XXXXXXXX")"
+          echo "rel=${dir##*/}" >> "$GITHUB_OUTPUT"
+          echo "root=$dir" >> "$GITHUB_OUTPUT"
+          echo "GIT_CONFIG_GLOBAL=$(mktemp "${RUNNER_TEMP}/git-config.XXXXXXXX")" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: ${{ steps.dirs.outputs.rel }}/source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ needs.prepare-reuse.outputs.pin }}
+          path: ${{ steps.dirs.outputs.rel }}/upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ppu-wheels-${{ inputs.build_run_id }}
+          path: ${{ steps.dirs.outputs.root }}/wheels
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ppu-whole-file-deps-${{ inputs.candidate_deps_run_id || github.run_id }}
+          path: ${{ steps.dirs.outputs.root }}/wheels/test-deps
+          run-id: ${{ inputs.candidate_deps_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Run the selected files in a disconnected single-card M890 container
+        env:
+          HF_HOME: /nas_aisw/datasets/hf_cache
+          PPU_CI_REUSE_CHECKPOINT_ROOT: /nas_aisw/datasets/checkpoints/LLM
+          PPU_CI_SOURCE_DIR: ${{ steps.dirs.outputs.root }}/source
+          PPU_CI_SOURCE_SHA: ${{ github.sha }}
+          PPU_CI_UPSTREAM_DIR: ${{ steps.dirs.outputs.root }}/upstream
+          PPU_CI_WHEELS_DIR: ${{ steps.dirs.outputs.root }}/wheels
+          PPU_CI_ARTIFACT_DIR: ${{ steps.dirs.outputs.root }}/reports
+          PPU_CI_RUNTIME_IMAGE: ${{ needs.prepare-reuse.outputs.image }}
+          PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+          PPU_CI_DEVICE_COUNT: "1"
+          PPU_CI_REQUIRE_PR_ARTIFACT: "false"
+          REUSE_SCOPE: ${{ inputs.reuse_scope }}
+          REUSE_CANDIDATE_SHARD: ${{ matrix.shard }}
+          REUSE_CANDIDATE_SHARDS: ${{ strategy.job-total }}
+          REUSE_CANDIDATE_FILES: ${{ inputs.candidate_files }}
+        run: bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" upstream-reuse
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.dirs.outcome == 'success'
+        with:
+          name: ppu-offline-reuse-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            ${{ steps.dirs.outputs.root }}/reports
+            ${{ steps.dirs.outputs.root }}/wheels/wheel-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove this shard's workspace
+        if: always() && steps.dirs.outcome == 'success'
+        env:
+          DIR: ${{ steps.dirs.outputs.root }}
+        run: |
+          [[ "${DIR%/*}" == "$GITHUB_WORKSPACE" && "${DIR##*/}" =~ ^ppu-offline\.[a-zA-Z0-9]{8}$ ]]
+          rm -rf -- "$DIR"

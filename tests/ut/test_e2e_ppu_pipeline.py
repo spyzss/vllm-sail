@@ -973,6 +973,9 @@ def test_accuracy_entrypoints_are_the_manual_debug_and_the_nightly_runs() -> Non
         "target",
         "models",
         "accuracy_models",
+        "reuse_scope",
+        "candidate_files",
+        "candidate_deps_run_id",
     }
     assert "accuracy-tests" in inputs["target"]["options"]
     assert "kernel-perf" in inputs["target"]["options"]
