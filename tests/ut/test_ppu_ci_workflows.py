@@ -721,12 +721,32 @@ def test_debug_structure():
     assert set(jobs) == set(expected_jobs) | {"prepare-reuse", "offline-reuse"}
     prepare = jobs["prepare-reuse"]
     offline = jobs["offline-reuse"]
-    assert offline["if"] == prepare["if"] == "inputs.target == 'upstream-reuse'"
+    assert prepare["if"] == (
+        "inputs.target == 'upstream-reuse' && inputs.candidate_deps_run_id == ''"
+    )
+    assert offline["if"] == (
+        "!cancelled() && inputs.target == 'upstream-reuse' && "
+        "(needs.prepare-reuse.result == 'success' || "
+        "(needs.prepare-reuse.result == 'skipped' && inputs.candidate_deps_run_id != ''))"
+    )
     assert offline["needs"] == "prepare-reuse"
+    cache_check = offline["steps"][0]
+    assert cache_check["uses"] == "actions/github-script@v7"
+    assert "process.env.ACTIONS_CACHE_MODE !== 'none'" in cache_check["with"]["script"]
     assert offline["strategy"]["max-parallel"] == 4
+    matrix = offline["strategy"]["matrix"]
+    assert "inputs.reuse_scope == 'all' && !inputs.candidate_files" in matrix["scope"]
+    assert '\'["whole","partial"]\'' in matrix["scope"]
+    assert "inputs.candidate_files && '[1]'" in matrix["shard"]
+    shards = ",".join(str(index) for index in range(1, 25))
+    assert f"'[{shards}]'" in matrix["shard"]
+    runtime = next(
+        step for step in offline["steps"] if "REUSE_SCOPE" in step.get("env", {})
+    )
+    assert runtime["env"]["REUSE_SCOPE"] == "${{ matrix.scope }}"
     assert (
-        offline["strategy"]["matrix"]["shard"]
-        == "${{ fromJSON(needs.prepare-reuse.outputs.shards) }}"
+        runtime["env"]["REUSE_CANDIDATE_SHARDS"]
+        == "${{ inputs.candidate_files && 1 || 24 }}"
     )
     assert "--require-hashes" in next(
         step["run"]

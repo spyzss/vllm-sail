@@ -165,7 +165,11 @@ if [[ "${mode}" == "upstream-reuse" && "${REUSE_CANDIDATE_SHARD:-0}" != 0 ]]; th
         echo "Invalid upstream reuse candidate shard" >&2
         exit 2
     fi
-    container+="-shard-${REUSE_CANDIDATE_SHARD}"
+    case "${REUSE_SCOPE:-}" in
+        whole|partial|all) ;;
+        *) echo "Invalid offline reuse scope" >&2; exit 2 ;;
+    esac
+    container+="-$REUSE_SCOPE-${REUSE_CANDIDATE_SHARD}"
     network=none
 fi
 
@@ -242,7 +246,7 @@ case "${mode}" in
             create+=(
                 --env REUSE_CANDIDATE_SHARD="${REUSE_CANDIDATE_SHARD}"
                 --env REUSE_CANDIDATE_SHARDS="${REUSE_CANDIDATE_SHARDS}"
-                --env REUSE_SCOPE="${REUSE_SCOPE:?Missing offline reuse scope}"
+                --env REUSE_SCOPE="${REUSE_SCOPE}"
                 --env REUSE_CANDIDATE_FILES="${REUSE_CANDIDATE_FILES:-}"
                 --env HF_DATASETS_OFFLINE=1 --env PIP_NO_INDEX=1
                 --env HF_HUB_DISABLE_TELEMETRY=1

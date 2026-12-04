@@ -44,7 +44,11 @@ def test_combined_selection_routes_every_file_once_and_preserves_variants():
     assert len(whole) == 466 and len(mixed) == 440
     combined = assigned_modules(pin, 1, 1, scope="all")
     assert combined == whole | mixed
-    shards = [assigned_modules(pin, n, 48, scope="all") for n in range(1, 49)]
+    shards = [
+        assigned_modules(pin, n, 24, scope=scope)
+        for scope in ("whole", "partial")
+        for n in range(1, 25)
+    ]
     assert sorted(path for shard in shards for path in shard) == sorted(combined)
     definition, variants = next(iter(partial["parameter_ids"].items()))
     path = definition.partition("::")[0]

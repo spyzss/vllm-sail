@@ -53,7 +53,6 @@ def assigned_modules(
                 raise ValueError(f"Module belongs to both offline manifests: {path}")
             selection[node] = variants
     paths = sorted(modules)
-    requested = requested.strip()
     if requested:
         subset = [name.strip() for name in requested.split(",")]
         if len(subset) != len(set(subset)) or set(subset) - set(modules):
