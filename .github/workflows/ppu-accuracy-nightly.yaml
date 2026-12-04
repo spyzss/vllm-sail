@@ -468,13 +468,16 @@ jobs:
     needs: select
     if: >-
       ${{ !cancelled() && needs.select.result == 'success' &&
-      inputs.image_tag != '' && inputs.image_digest == '' }}
+      ((inputs.image_tag != '' && inputs.image_digest == '') ||
+      (inputs.image_digest != '' && (needs.select.outputs.recipe_810e_matrix || '') != '' &&
+      needs.select.outputs.recipe_810e_matrix != '{"include":[]}')) }}
     runs-on: 8-ppu-m890p
     timeout-minutes: 10
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
       image_digest: ${{ steps.resolve.outputs.image_digest }}
+      runtime_image: ${{ steps.resolve.outputs.runtime_image }}
     steps:
       - name: Prepare isolated trusted CI checkout
         id: workspace
@@ -507,24 +510,29 @@ jobs:
           test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
           python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
 
-      - name: Resolve tag to immutable digest once
+      - name: Resolve immutable runtime image once
         id: resolve
         env:
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ needs.select.outputs.version }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          digest_file="$(mktemp "${RUNNER_TEMP}/ppu-runtime-digest.XXXXXX")"
-          image_id="$(PPU_CI_RUNTIME_DIGEST_OUT="$digest_file" bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
+          resolved_dir="$(mktemp -d "${RUNNER_TEMP}/ppu-runtime-image.XXXXXX")"
+          trap 'rm -rf -- "$resolved_dir"' EXIT
+          image_id="$(PPU_CI_RUNTIME_DIGEST_OUT="$resolved_dir/digest" \
+            PPU_CI_RUNTIME_REF_OUT="$resolved_dir/ref" \
+            bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
           [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          raw_digest="$(<"$digest_file")"
-          rm -f -- "$digest_file"
+          raw_digest="$(<"$resolved_dir/digest")"
           digest="${raw_digest#@}"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          runtime_image="$(<"$resolved_dir/ref")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ||
+                "$runtime_image" != *"@$digest" || "$runtime_image" =~ [[:space:]] ]]; then
             echo "Failed to resolve immutable runtime image digest." >&2
             exit 1
           fi
-          printf 'image_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'image_digest=%s\nruntime_image=%s\n' "$digest" "$runtime_image" >> "$GITHUB_OUTPUT"
 
       - name: Clean up isolated checkout directories
         if: always() && steps.workspace.outcome == 'success'
@@ -635,7 +643,7 @@ jobs:
     if: >-
       ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
       needs.select.result == 'success' &&
-      needs.select.outputs.recipe_810e_matrix != '' &&
+      (needs.select.outputs.recipe_810e_matrix || '') != '' &&
       needs.select.outputs.recipe_810e_matrix != '{"include":[]}' &&
       (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') &&
       (needs.build.result == 'success' ||
@@ -648,7 +656,7 @@ jobs:
       wheel_source_sha: ${{ needs.select.outputs.target_sha }}
       build_run_id: ${{ !inputs.skip_wheel_build && github.run_id || '' }}
       recipe_matrix: ${{ needs.select.outputs.recipe_810e_matrix }}
-      image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
+      runtime_image: ${{ needs.resolve-image.outputs.runtime_image }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
 
   notify-summary:

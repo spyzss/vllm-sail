@@ -2584,15 +2584,22 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
             "inputs.image_digest": digest,
         }
         assert bool(expression(resolve_job["if"], ctx)) is expected
+        with_810e = {
+            **ctx,
+            "needs.select.outputs.recipe_810e_matrix": '{"include":[{"key":"model-810e"}]}',
+        }
+        assert bool(expression(resolve_job["if"], with_810e)) is bool(tag or digest)
 
     pin_step = next(s for s in resolve_job["steps"] if s.get("id") == "resolve")
     fake_trusted = tmp_path / "trusted"
     (fake_trusted / "scripts/ci").mkdir(parents=True)
     expected_digest = "sha256:" + "f" * 64
+    expected_ref = f"registry.example/nightly/ppu@{expected_digest}"
     (fake_trusted / "scripts/ci/ppu_runtime_image.sh").write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f'printf "@{expected_digest}\\n" >"${{PPU_CI_RUNTIME_DIGEST_OUT:?}}"\n'
+        f'printf "{expected_ref}\\n" >"${{PPU_CI_RUNTIME_REF_OUT:?}}"\n'
         f'printf "sha256:{"1" * 64}\\n"\n',
         encoding="utf-8",
     )
@@ -2613,7 +2620,13 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert gh_out.read_text().strip() == f"image_digest={expected_digest}"
+    assert gh_out.read_text().splitlines() == [
+        f"image_digest={expected_digest}",
+        f"runtime_image={expected_ref}",
+    ]
+    assert jobs["recipe-810e"]["with"]["runtime_image"] == (
+        "${{ needs.resolve-image.outputs.runtime_image }}"
+    )
 
     for consumer in ("accuracy", "recipe-model-sanity"):
         assert "resolve-image" in jobs[consumer]["needs"]

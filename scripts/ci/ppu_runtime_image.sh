@@ -26,6 +26,7 @@ esac
 image_tag="${PPU_CI_RUNTIME_IMAGE_TAG:-}"
 image_digest="${PPU_CI_RUNTIME_IMAGE_DIGEST:-}"
 digest_out="${PPU_CI_RUNTIME_DIGEST_OUT:-}"
+ref_out="${PPU_CI_RUNTIME_REF_OUT:-}"
 pull_max_attempts="${PPU_CI_DOCKER_PULL_MAX_ATTEMPTS:-3}"
 pull_initial_backoff_s="${PPU_CI_DOCKER_PULL_INITIAL_BACKOFF_S:-5}"
 if [[ ! "${pull_max_attempts}" =~ ^[1-9][0-9]*$ ]] || (( pull_max_attempts > 10 )); then
@@ -265,5 +266,12 @@ if [[ -n "${digest_out}" ]]; then
     else
         : >"${digest_out}"
     fi
+fi
+if [[ -n "${ref_out}" ]]; then
+    [[ -n "${resolved_digest}" ]] || {
+        echo "Runtime image has no verified repository digest" >&2
+        exit 2
+    }
+    printf '%s@%s\n' "${target_repo:-${default_repo}}" "${resolved_digest}" >"${ref_out}"
 fi
 printf '%s\n' "${image_id}"

@@ -215,6 +215,7 @@ exit 1
     )
     docker.chmod(0o755)
     digest_out = tmp_path / "digest.txt"
+    ref_out = tmp_path / "ref.txt"
 
     base_env = {
         **os.environ,
@@ -243,13 +244,18 @@ exit 1
     # Tag-only override forces docker pull and records redacted @sha256 digest.
     proc = subprocess.run(
         ["bash", str(ROOT / "scripts/ci/ppu_runtime_image.sh")],
-        env={**base_env, "PPU_CI_RUNTIME_IMAGE_TAG": "nightly-20261122"},
+        env={
+            **base_env,
+            "PPU_CI_RUNTIME_IMAGE_TAG": "nightly-20261122",
+            "PPU_CI_RUNTIME_REF_OUT": str(ref_out),
+        },
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == expected_id
     assert digest_out.read_text().strip() == f"@{expected_digest}"
+    assert ref_out.read_text().strip() == f"{override_repo}@{expected_digest}"
     assert "registry.internal" not in proc.stdout + proc.stderr + digest_out.read_text()
     assert f"pull {override_repo}:nightly-20261122" in docker_log.read_text()
 
