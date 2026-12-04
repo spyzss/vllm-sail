@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL: bool = True
+    VLLM_SAIL_KIMI_K3_SP_WITH_PP: bool = True
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
@@ -506,6 +507,24 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "Shard MoE input tokens across TP ranks for Kimi K3 MegaMoE "
             "PP>1 configurations instead of replicating the full sequence "
             "on every rank; `0` restores the replicated-token path."
+        ),
+    ),
+    # Model-level sequence parallelism for eligible Kimi K3 MegaMoE TP/PP
+    # configurations by default (output parity verified against the upstream
+    # full-token path); set to 0 to restore upstream behaviour. It supersedes
+    # the MoE-local sharding above whenever both would apply.
+    _bool_spec(
+        "VLLM_SAIL_KIMI_K3_SP_WITH_PP",
+        section="Backend selection",
+        default=True,
+        description=(
+            "Enable model-level sequence parallelism for Kimi K3 when "
+            "pipeline parallelism is on: non-first PP ranks shard the "
+            "incoming intermediate tensors and non-last ranks all-gather "
+            "at the stage boundary (the DeepSeek V3.2 pattern). Replaces "
+            "the per-layer o_proj AllReduce with AG/RS around attention "
+            "and supersedes the MoE-local SP path when both would apply. "
+            "`0` restores the upstream full-token layout."
         ),
     ),
     # Shared upstream name; PPU extends the choices through its general plugin.

@@ -66,10 +66,13 @@ _upstream_moe_forward = KimiMoE.forward
     ),
 )
 def moe_init(self, *args, **kwargs) -> None:
-    # PPU MODIFICATION: begin — model-level SP is disabled for PP>1. Opt into
-    # the same contract only inside this MoE, which both shards MegaMoE's token
-    # capacity and gives the shared expert the correct SP weight/collective
-    # semantics. Do not enable the surrounding decoder or pipeline SP path.
+    # PPU MODIFICATION: begin — Upstream disables model-level SP for PP>1.
+    # kimi_k3_sp_pp re-enables it by default (VLLM_SAIL_KIMI_K3_SP_WITH_PP)
+    # for eligible MegaMoE configurations; this is the fallback when that flag
+    # is off or the model-level gate does not clear. Opt into the same contract
+    # only inside this MoE, which both shards MegaMoE's token capacity and
+    # gives the shared expert the correct SP weight/collective semantics. Do
+    # not enable the surrounding decoder or pipeline SP path.
     is_ppu = current_platform.is_ppu()
     vllm_config = kwargs.get("vllm_config")
     if vllm_config is None and len(args) > 1:
