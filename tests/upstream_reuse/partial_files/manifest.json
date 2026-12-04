@@ -1,22 +1,6 @@
 {
   "upstream_sha": "baf1dbedbdfdd45ef1f77740c7a9752b520998c0",
   "modules": {
-    "tests/basic_correctness/memory/cumem/test_cumem.py": [
-      "test_basic_cumem",
-      "test_cudagraph_pool_sleep",
-      "test_cumem_with_cudagraph",
-      "test_discard_tags",
-      "test_level2_discards_ordinary_tensor_with_weights_tag",
-      "test_level2_keeps_what_the_update_does_not_rewrite",
-      "test_python_error",
-      "test_reentered_tag",
-      "test_runtime_state_survives_sleep",
-      "test_selective_wake_restores_internal_tags",
-      "test_workspace_scratch_discarded_on_sleep"
-    ],
-    "tests/benchmarks/test_custom_dataset_seed.py": [
-      "test_custom_dataset_keeps_numeric_string_prompts"
-    ],
     "tests/benchmarks/test_forward_cli.py": [
       "test_balanced_routing_restores_expert_bias",
       "test_bench_forward_rejects_oversized_verify",
@@ -68,7 +52,6 @@
       "test_disable_compile_cache_skips_aot_save",
       "test_force_aot_load",
       "test_no_dynamo_cache_entry",
-      "test_partition_wrapper_applied_on_aot_load",
       "test_save_and_load",
       "test_save_and_load_slice",
       "test_shape_env",
@@ -131,41 +114,6 @@
       "test_mnnvl_multimem_reduce_scatter_skips_rendezvous_after_peer_alloc_failure",
       "test_mnnvl_multimem_reduce_scatter_warns_on_rendezvous_failure"
     ],
-    "tests/distributed/test_dcp_a2a.py": [
-      "TestDCPCommBackendConfig::test_ag_rs_with_dcp_1_valid",
-      "TestDCPCommBackendConfig::test_default_is_ag_rs",
-      "TestDCPCommBackendConfig::test_invalid_backend_rejected",
-      "TestLSEWeightedCombine::test_ag_rs_masks_empty_shard_and_padded_lse",
-      "TestLSEWeightedCombine::test_base2_return_lse",
-      "TestLSEWeightedCombine::test_dominant_rank",
-      "TestLSEWeightedCombine::test_empty_shard_ignores_undefined_output",
-      "TestLSEWeightedCombine::test_equal_lse",
-      "TestLSEWeightedCombine::test_importable",
-      "TestLSEWeightedCombine::test_lse_pack_dim",
-      "TestLSEWeightedCombine::test_mathematically_correct",
-      "TestLSEWeightedCombine::test_return_lse",
-      "TestLSEWeightedCombine::test_single_rank"
-    ],
-    "tests/distributed/test_dcp_direct_a2a_lse_reduce.py": [
-      "TestDirectDCPGating::test_auto_with_unsupported_dtype_returns_none",
-      "TestDirectDCPGating::test_env_disabled_returns_none",
-      "TestDirectDCPGating::test_forced_with_unsupported_dtype_raises",
-      "TestDirectDCPGating::test_gather_requires_multicast",
-      "TestDirectDCPGating::test_kv_gather_env_disabled_returns_none",
-      "TestDirectDCPGating::test_kv_gather_flag_is_independent",
-      "TestDirectDCPGating::test_kv_gather_rejects_invalid_workspace_geometry",
-      "TestDirectDCPGating::test_q_gather_env_disabled_returns_none",
-      "TestDirectDCPGating::test_q_gather_flag_is_independent",
-      "TestDirectDCPGating::test_q_gather_rejects_invalid_workspace_geometry",
-      "TestDirectDCPGating::test_zero_ubatches_raises",
-      "test_dcp_chunk_workspace_alignment_covers_interleave",
-      "test_dcp_workspace_covers_decode_width",
-      "test_mla_dcp_manager_selects_direct_backends",
-      "test_mla_dcp_manager_selects_fallback_backends",
-      "test_mla_dcp_manager_selects_pcp_combine",
-      "test_sparse_mla_builder_initializes_dcp_manager",
-      "test_sparse_mla_workspace_preserves_non_dcp_size"
-    ],
     "tests/distributed/test_engram_dp_shard.py": [
       "test_engram_dp_shard_size_respects_node_boundaries",
       "test_engram_dp_shared_memory_runtime_requirements",
@@ -187,7 +135,6 @@
       "test_global_load_balance_fallback",
       "test_multiple_layers",
       "test_parameter_validation",
-      "test_policy_process_does_not_initialize_accelerators_or_distributed",
       "test_policy_process_exits_if_owner_is_killed_during_planning",
       "test_policy_process_explains_incompatible_policy_before_starting_child",
       "test_policy_process_ignores_shadowing_cwd_package",
@@ -225,11 +172,6 @@
     ],
     "tests/distributed/test_eplb_quant_scale_consistency.py": [
       "test_fp8_per_tensor_alphas_registered_and_aliased"
-    ],
-    "tests/distributed/test_eplb_spec_decode.py": [
-      "test_dspark_loads_all_local_eplb_redundant_experts",
-      "test_eplb_registers_dspark_draft_when_supported",
-      "test_eplb_skips_dspark_registration_with_dummy_weights"
     ],
     "tests/distributed/test_eplb_utils.py": [
       "test_allreduce_list_reduces_single_tensor_in_place",
@@ -287,10 +229,6 @@
     ],
     "tests/distributed/test_pipeline_partition.py": [
       "test_custom_layer_partition"
-    ],
-    "tests/distributed/test_pynccl.py": [
-      "test_pynccl_suspend_noop_without_symbol",
-      "test_pynccl_suspend_resume_idempotent"
     ],
     "tests/distributed/test_quick_all_reduce.py": [
       "test_close_closes_flydsl_int4",
@@ -514,41 +452,6 @@
       "test_sharded_rdt_trainer_init_requires_source",
       "test_sharded_rdt_worker_init_info_carries_the_ownership_table",
       "test_sharded_rdt_worker_init_info_is_group_major"
-    ],
-    "tests/distributed/test_shm_broadcast.py": [
-      "test_acquire_read_releases_slot_when_reader_raises",
-      "test_arena_dtype_roundtrip",
-      "test_arena_oversize_falls_back",
-      "test_arena_pickler_composes",
-      "test_arena_pickler_excludes_requires_grad_and_conj",
-      "test_arena_pickler_excludes_tensor_subclasses",
-      "test_arena_pickler_noncontig_falls_through",
-      "test_arena_release_survives_intervening_flush_from_another_tensor",
-      "test_arena_slot_lifecycle",
-      "test_arena_slot_not_released_while_tensor_retained_across_multiple_flushes",
-      "test_arena_slot_not_released_while_view_retained",
-      "test_arena_unregisters_pinned_memory_on_del",
-      "test_arena_zero_copy_roundtrip",
-      "test_broadcast_retains_values_after_ring_reuse",
-      "test_busy_reader_consumes_write_notifications",
-      "test_check_shm_free_space_checks_cgroup",
-      "test_check_shm_free_space_raises_when_insufficient",
-      "test_create_from_handle_tolerates_arena_attach_failure",
-      "test_distributed_run_reports_timeout",
-      "test_readable_does_not_wait_on_remote_socket",
-      "test_readable_reports_pending_message_without_consuming",
-      "test_reader_in_reference_cycle_is_collected_without_blocking",
-      "test_reader_rechecks_shm_after_idle_wait_timeout_without_notify",
-      "test_reader_timeout_caps_indefinite_waits",
-      "test_reduce_tensor_fallback",
-      "test_remote_subscribe_addr_unique_concurrent_writers",
-      "test_shm_ring_buffer_creation_checks_free_space",
-      "test_shm_tensor_arena_creation_checks_free_space",
-      "test_spin_until_readable_returns_on_each_condition",
-      "test_spin_until_readable_sleeps_on_remote_socket",
-      "test_tensor_arena_registry_is_weak_and_survives_shutdown",
-      "test_tensor_pickle_roundtrip",
-      "test_warning_logs"
     ],
     "tests/distributed/test_symm_mem_allreduce.py": [
       "test_cross_node_without_nvlink_skips_symmetric_memory"
@@ -1175,9 +1078,6 @@
       "test_stream_completed_response_reuses_streamed_items",
       "test_streaming_parallel_tool_calls"
     ],
-    "tests/entrypoints/openai/test_openai_schema.py": [
-      "test_openapi_exposes_completion_response_schemas"
-    ],
     "tests/entrypoints/openai/test_return_tokens_as_ids.py": [
       "test_responses_api_logprobs_with_return_tokens_as_token_ids"
     ],
@@ -1228,46 +1128,6 @@
       "test_rejected_request_is_not_recorded",
       "test_route_records_its_operation"
     ],
-    "tests/entrypoints/scale_out/derender/test_derender.py": [
-      "test_derender_chat_bounded_payload_succeeds",
-      "test_derender_chat_empty_token_ids",
-      "test_derender_chat_kv_transfer_params_passthrough",
-      "test_derender_chat_logprobs",
-      "test_derender_chat_logprobs_bytes",
-      "test_derender_chat_metrics_passthrough",
-      "test_derender_chat_model_omitted_resolves_served_name",
-      "test_derender_chat_negative_token_ids_rejected",
-      "test_derender_chat_null_token_ids",
-      "test_derender_chat_oversized_logprobs_rejected",
-      "test_derender_chat_oversized_prompt_token_ids_rejected",
-      "test_derender_chat_oversized_token_ids_rejected",
-      "test_derender_chat_oversized_top_logprobs_rejected",
-      "test_derender_chat_passes_stop_reason_through",
-      "test_derender_chat_prompt_logprobs_passthrough",
-      "test_derender_chat_returns_requested_prompt_token_ids",
-      "test_derender_chat_roundtrip",
-      "test_derender_chat_too_many_choices_rejected",
-      "test_derender_chat_top_logprobs",
-      "test_derender_chat_unknown_model",
-      "test_derender_chat_usage",
-      "test_derender_chat_usage_default",
-      "test_derender_chat_usage_falls_back_to_generate_usage",
-      "test_derender_chat_usage_prompt_tokens_beats_generate_usage",
-      "test_derender_completion_empty_generate_responses",
-      "test_derender_completion_kv_transfer_params_passthrough",
-      "test_derender_completion_logprobs",
-      "test_derender_completion_oversized_prompt_token_ids_rejected",
-      "test_derender_completion_oversized_token_ids_rejected",
-      "test_derender_completion_passes_stop_reason_through",
-      "test_derender_completion_prompt_token_ids_length_mismatch",
-      "test_derender_completion_prompt_tokens_length_mismatch",
-      "test_derender_completion_roundtrip",
-      "test_derender_completion_too_many_generate_responses_rejected",
-      "test_derender_completion_usage_aggregation",
-      "test_derender_completion_usage_fallback_is_per_response",
-      "test_derender_completion_usage_falls_back_to_generate_usage",
-      "test_derender_completion_usage_prompt_tokens_beats_generate_usage"
-    ],
     "tests/entrypoints/scale_out/derender/test_derender_stream.py": [
       "TestDerenderStreamStateValidation::test_negative_prefix_offset_rejected",
       "TestDerenderStreamStateValidation::test_negative_read_offset_rejected",
@@ -1290,12 +1150,7 @@
       "TestServingDerenderStreamValidation::test_too_many_choices_rejected",
       "test_negative_prompt_token_ids_rejected",
       "test_stream_parsed_missing_chat_request_rejected",
-      "test_stream_parsed_missing_prompt_token_ids_rejected",
-      "test_streaming_chat_derender_roundtrip",
-      "test_streaming_completion_derender_roundtrip",
-      "test_streaming_derender_invalid_body_returns_400",
-      "test_streaming_derender_non_object_body_returns_400",
-      "test_streaming_usage_chunk"
+      "test_stream_parsed_missing_prompt_token_ids_rejected"
     ],
     "tests/entrypoints/scale_out/derender/test_generate_logprobs_conversion.py": [
       "test_byte_fallback_second_half_uses_preceding_token_as_context",
@@ -1304,60 +1159,17 @@
       "test_token_ids_are_decoded_with_bytes_and_order_preserved",
       "test_unknown_top_id_does_not_shift_the_other_candidates"
     ],
-    "tests/entrypoints/scale_out/render/test_launch_render.py": [
-      "test_chat_render_basic",
-      "test_chat_render_multi_turn",
-      "test_chat_render_multiple_chat_templates",
-      "test_completion_render_basic",
-      "test_completion_render_multiple_prompts",
-      "test_health_endpoint",
-      "test_models_endpoint",
-      "test_render_invalid_model_error_is_bounded",
-      "test_render_is_fast"
-    ],
     "tests/entrypoints/scale_out/render/test_render.py": [
-      "test_chat_completion_render_basic",
-      "test_chat_completion_render_error_invalid_model",
-      "test_chat_completion_render_multi_turn",
-      "test_chat_completion_render_with_sampling_params",
-      "test_chat_completion_render_with_stream_true",
-      "test_chat_render_default_no_token_offsets",
-      "test_chat_render_emits_token_offsets",
-      "test_chat_render_generates_unique_request_ids",
-      "test_chat_render_header_request_id_wins",
-      "test_chat_render_honors_body_request_id",
-      "test_chat_render_keeps_reserved_tokens_as_text_for_deepseek_v41",
-      "test_completion_render_basic",
-      "test_completion_render_default_no_token_offsets",
-      "test_completion_render_emits_token_offsets",
-      "test_completion_render_error_invalid_model",
-      "test_completion_render_keeps_default_max_tokens",
-      "test_completion_render_multiple_prompts",
-      "test_completion_render_multiple_prompts_token_offsets",
-      "test_completion_render_no_generation",
-      "test_completion_render_request_id_multiple_prompts",
-      "test_completion_render_request_id_single_prompt",
-      "test_completion_render_truncated_token_offsets",
-      "test_messages_render_basic",
-      "test_messages_render_error_invalid_model",
-      "test_messages_render_merges_inline_system",
-      "test_messages_render_system_and_multi_turn",
-      "test_messages_render_tool_search_result_for_deepseek_v41",
       "test_render_chat_hoists_transfer_params_out_of_extra_args",
       "test_render_completion_hoists_transfer_params_for_every_prompt",
       "test_render_completion_rejects_beam_search",
       "test_render_forwards_return_token_ids",
       "test_render_messages_resolves_disabled_thinking",
-      "test_render_omits_null_token_id_override",
       "test_render_response_serializes_multimodal_data_with_orjson",
       "test_render_responses_carries_reasoning_parser_kwargs",
       "test_render_responses_rejects_empty_token_ids",
       "test_render_responses_rejects_previous_response_id",
       "test_render_responses_returns_generate_request_without_stored_state",
-      "test_responses_render_basic",
-      "test_responses_render_includes_prior_input_items",
-      "test_responses_render_input_list_reports_only_first_invalid_item",
-      "test_responses_render_rejects_previous_response_id_over_http",
       "test_responses_render_route_documents_not_implemented",
       "test_responses_render_route_is_registered",
       "test_scale_out_reuses_token_counting_effort_probe",
@@ -1488,9 +1300,7 @@
       "test_flash_attn_accepts_handled_fp8_variants",
       "test_flash_attn_rejects_unhandled_kv_cache_dtypes",
       "test_fp32_fallback",
-      "test_hopper_sparse_mla_selects_flashinfer_with_hisparse",
       "test_invalid_backend",
-      "test_sm120_selects_flashinfer_sparse_mla",
       "test_sm120_sparse_mla_has_no_hisparse_backend"
     ],
     "tests/kernels/attention/test_flashinfer.py": [
@@ -1597,7 +1407,6 @@
       "test_folding_the_cast_in_beats_casting_around_it",
       "test_nothing_is_rounded_before_the_store",
       "test_out_dtype_defaults_to_the_input_dtype",
-      "test_postnorm_gated_residual_empty_input",
       "test_unsupported_flashinfer_post_norm_uses_triton"
     ],
     "tests/kernels/core/test_pos_encoding.py": [
@@ -1904,9 +1713,6 @@
     "tests/kernels/quantization/test_int8_kernel.py": [
       "test_w8a8_fp8_fused_moe"
     ],
-    "tests/kernels/quantization/test_marlin_gemm.py": [
-      "test_marlin_persistent_locks_cuda_graph_streams"
-    ],
     "tests/kernels/quantization/test_marlin_tile_padding.py": [
       "test_check_marlin_supports_layer_allow_tile_padding",
       "test_check_moe_marlin_supports_layer_padding",
@@ -1960,25 +1766,19 @@
     "tests/kernels/test_bf16_skinny_gemm.py": [
       "test_build_plan_matches_selector",
       "test_cute_configs_match_measured_table",
-      "test_cute_residual_epilogue",
-      "test_cute_residual_epilogue_cuda_graph_capture",
       "test_device_build_plan_matches_table",
       "test_device_table_is_keyed_by_shape",
-      "test_dsv3_cuda_graph_capture_tile_branches",
       "test_fallback_preserves_default_method",
       "test_glm52_installer_maps_only_selected_unquantized_shapes",
       "test_glm52_layout_rejects_nonpacked_single_row_view",
       "test_glm52_low_latency_table_capability_routing",
       "test_glm52_projection_plans_are_separate",
-      "test_glm52_q_b_nonpacked_single_row_falls_back",
       "test_glm52_sm107_warp_splitk_rows",
       "test_glm52_warp_splitk_warmup_keys",
       "test_installation_is_shape_specific_and_unquantized",
       "test_installation_requires_bf16_sm103",
       "test_kda_overlap_configs_match_measured_table",
-      "test_kda_projection_overlap_cuda_graph",
       "test_kda_qkvg_flashinfer_backend",
-      "test_latent_moe_production_layout_residual",
       "test_low_latency_table_capability_routing",
       "test_maybe_use_skinny_gemm",
       "test_packed_row_major_rejects_single_row_slice",
@@ -1995,9 +1795,6 @@
       "test_unlisted_shape_and_unselected_tokens_fall_back"
     ],
     "tests/kernels/test_compressor_kv_cache.py": [
-      "test_c128_skip_is_not_baked_into_cuda_graph",
-      "test_deepseek_v4_attention_quant_cache_roundtrip",
-      "test_deepseek_v4_quant_magnitude_range",
       "test_get_c128_boundary",
       "test_get_dspark_swa_index_width",
       "test_indexer_gather_accepts_upper_bound_output",
@@ -2042,11 +1839,6 @@
       "test_prepare_groups_query_metadata",
       "test_select_expand_groups"
     ],
-    "tests/kernels/test_shuffle_rows.py": [
-      "test_shuffle_rows_contiguous_output",
-      "test_shuffle_rows_device_consistency",
-      "test_shuffle_rows_invalid_indices_are_zeroed"
-    ],
     "tests/lora/test_fused_moe_lora_kernel.py": [
       "test_fused_moe_lora_expert_parallel",
       "test_fused_moe_lora_kernel",
@@ -2089,7 +1881,6 @@
       "test_tensor_adapter_module_validation"
     ],
     "tests/lora/test_lora_functions.py": [
-      "test_lora_functions_async",
       "test_memory_lora_request_validation"
     ],
     "tests/lora/test_moe_lora_ep_load.py": [
@@ -2223,11 +2014,9 @@
     "tests/model_executor/model_loader/instanttensor_loader/test_weight_utils.py": [
       "test_instanttensor_cpu_table_only_checkpoint",
       "test_instanttensor_embedding_table_routing",
-      "test_instanttensor_ep_collective_loading",
-      "test_instanttensor_ep_filter_cuda"
+      "test_instanttensor_ep_collective_loading"
     ],
     "tests/model_executor/model_loader/tensorizer_loader/test_tensorizer.py": [
-      "test_deserialized_hf_weights_are_ready_for_forward",
       "test_tensorize_vllm_model_shuts_down_engine"
     ],
     "tests/model_executor/model_loader/test_checkpoint_weight_patch.py": [
@@ -2358,15 +2147,10 @@
     "tests/models/glm5next/test_kda_prefill_conv.py": [
       "test_planar_conv_bias_and_bf16_weights",
       "test_planar_conv_empty_batch",
-      "test_planar_conv_fp32_states",
-      "test_planar_conv_full_chunked_prefill_step",
-      "test_planar_conv_launch_knobs",
       "test_planar_conv_matches_causal_conv1d",
-      "test_planar_conv_narrow_blocks_fall_back",
       "test_planar_conv_pays_off_rule",
       "test_planar_conv_rejects_bad_inputs",
       "test_planar_conv_single_plane_without_activation",
-      "test_planar_conv_unaligned_rows_fall_back",
       "test_planar_conv_warmup_covers_the_runtime_variants",
       "test_planar_prefill_conv_fp32_states_in_layer",
       "test_planar_prefill_conv_matches_stock_in_layer",
@@ -2534,7 +2318,6 @@
     ],
     "tests/models/multimodal/processing/test_gemma4.py": [
       "test_audio_batching_preserves_single_frame",
-      "test_embed_patches_normalizes_channel_last_patches",
       "test_encoder_chunk_no_free_memory_falls_back_to_one",
       "test_encoder_chunk_roomy_gpu_keeps_batching",
       "test_encoder_chunk_tight_budget_fits_in_free",
@@ -2783,7 +2566,6 @@
       "test_layer_v_head_dim_reaches_the_backend"
     ],
     "tests/models/test_minimax_m3_mega_moe.py": [
-      "test_mega_moe_allocates_the_shared_expert_once",
       "test_mega_moe_is_gated_on_nvfp4_checkpoints"
     ],
     "tests/models/test_muse_spark_logits_local.py": [
@@ -2879,22 +2661,16 @@
       "test_cache_put_and_get",
       "test_cache_ttl_eviction_during_write",
       "test_cache_ttl_expiry",
-      "test_fetch_image_cache_evicted_after_stat",
       "test_fetch_image_data_url_malformed",
       "test_fetch_image_data_url_with_params",
       "test_fetch_image_error_conversion",
-      "test_fetch_image_http",
       "test_fetch_image_keep_original_mode",
-      "test_fetch_image_local_files",
       "test_fetch_image_local_files_relative_allowed_path",
-      "test_fetch_image_local_files_with_space_in_name",
-      "test_fetch_video_http_with_dynamic_loader",
       "test_fetch_video_io_defaults_yield_to_media_io_kwargs",
       "test_get_cached_bytes_file_deleted_before_read",
       "test_placeholder_range_extract_embeds_range",
       "test_placeholder_range_get_embeds_indices_in_range",
-      "test_ssrf_bypass_backslash_disallowed_domain",
-      "test_ssrf_bypass_backslash_in_url"
+      "test_ssrf_bypass_backslash_disallowed_domain"
     ],
     "tests/multimodal/media/test_image.py": [
       "test_allowed_image_formats_exclude_external_renderer_plugins",
@@ -2992,15 +2768,10 @@
       "test_glm5next_backend_indices_match_sampler",
       "test_glm5next_backend_metadata_contract",
       "test_glm5next_backend_selected_for_processor",
-      "test_opencv_demux_counts_frames_when_video_header_lacks_metadata",
-      "test_opencv_reuses_capture_for_metadata",
-      "test_opencv_single_frame_video_survives_metadata_probe",
       "test_pynvvideocodec_backend_accounts_raw_decoded_frames",
       "test_pynvvideocodec_caches_decoder_caps_per_stream_format",
-      "test_pynvvideocodec_chunked_decode_preserves_frame_order",
       "test_pynvvideocodec_clamps_configured_bounds_per_codec",
       "test_pynvvideocodec_codec_uses_dynamic_sampling_strategy",
-      "test_pynvvideocodec_corrupted_videos_raise_value_error",
       "test_pynvvideocodec_cross_subclass_shares_single_pool",
       "test_pynvvideocodec_decoder_slot_rebuilds_for_larger_bounds",
       "test_pynvvideocodec_decoder_slot_retains_simple_decoder",
@@ -3009,7 +2780,6 @@
       "test_pynvvideocodec_decodes_frames_in_bounded_batches",
       "test_pynvvideocodec_default_orientation_envelope_respects_decoder_caps",
       "test_pynvvideocodec_failed_rebuild_retires_decoder_slot",
-      "test_pynvvideocodec_keyframe_sampling_decodes_keyframes",
       "test_pynvvideocodec_native_metadata_error_is_not_chained",
       "test_pynvvideocodec_rejects_invalid_hw_decoders",
       "test_pynvvideocodec_rejects_invalid_keyframe_sampling",
@@ -3019,7 +2789,6 @@
       "test_pynvvideocodec_uses_bounded_orientation_envelope_by_default",
       "test_pynvvideocodec_validates_configured_decoder_bounds",
       "test_video_backend_handles_broken_frames",
-      "test_video_backend_handles_edit_list_trimmed_video",
       "test_video_backend_kwargs_are_separated_from_sampling_kwargs",
       "test_video_backend_rejects_options_for_another_decoder",
       "test_video_decoder_spec_validates_frame_recovery",
@@ -3028,13 +2797,6 @@
       "test_video_recovery_dynamic_backend",
       "test_video_recovery_simulated_failures",
       "test_video_recovery_with_corrupted_file"
-    ],
-    "tests/parser/cohere/test_tool_calls.py": [
-      "TestExtractToolCalls::test_nonstreaming",
-      "TestExtractToolCalls::test_streaming",
-      "TestExtractToolCalls::test_streaming_content",
-      "TestExtractToolCalls::test_streaming_nonstreaming_agree",
-      "TestExtractToolCalls::test_streaming_reasoning"
     ],
     "tests/parser/engine/test_gemma4_streaming_reasoning.py": [
       "TestAdapterExtractReasoning::test_no_reasoning_returns_none",
@@ -3116,25 +2878,12 @@
     "tests/parser/test_parse.py": [
       "test_count_history_tool_calls_responses_request"
     ],
-    "tests/plugins_tests/bitsandbytes/test_bitsandbytes.py": [
-      "test_bitsandbytes_passes_revision_by_name"
-    ],
     "tests/plugins_tests/lora_resolvers/test_filesystem_resolver.py": [
       "test_missing_adapter"
     ],
     "tests/plugins_tests/lora_resolvers/test_hf_hub_resolver.py": [
       "test_invalid_repo",
       "test_missing_adapter"
-    ],
-    "tests/plugins_tests/test_platform_plugins.py": [
-      "test_oot_custom_op",
-      "test_oot_pluggable_layer",
-      "test_platform_plugins"
-    ],
-    "tests/plugins_tests/test_stats_logger_plugins.py": [
-      "test_invalid_stat_logger_plugin_raises",
-      "test_no_plugins_loaded_if_env_empty",
-      "test_stat_logger_plugin_is_discovered"
     ],
     "tests/quantization/test_auto_round.py": [
       "TestGetLayerConfigFusedQKV::test_exact_fusion_key_match",
@@ -3312,46 +3061,6 @@
       "test_targets_reject_overlapping_patterns",
       "test_targets_reject_partially_matched_fused_layer"
     ],
-    "tests/quantization/test_quark.py": [
-      "TestQuarkInt4Format::test_quark_apply_mapper_ignores_non_string_list_entries",
-      "TestQuarkInt4Format::test_quark_apply_mapper_updates_exclude_and_layer_quant_config",
-      "TestQuarkInt4Format::test_quark_exclude_matches_via_mapper_prefix",
-      "TestQuarkInt4Format::test_quark_int4_moe_uses_native_moe_method",
-      "TestQuarkInt4Format::test_quark_int4_scheme_requires_weight_config_fields",
-      "TestQuarkInt4Format::test_quark_int4_scheme_supports_asymmetric_weights",
-      "TestQuarkInt4Format::test_quark_moe_loader_shards_w2_zero_point_across_tp_ranks",
-      "TestQuarkInt4Format::test_quark_order_pack_method_uses_native_int4_scheme",
-      "TestQuarkInt4Format::test_quark_shared_expert_gate_keeps_quantized_tensors",
-      "TestQuarkInt4Format::test_triton_wna16_experts_supports_asymmetric_int4",
-      "test_fused_name_listed_directly_is_skipped",
-      "test_glm5next_gate_up_proj_mapping_is_genuine_fusion",
-      "test_glm5next_genuine_fusion_resolves_gate_up_to_block_fp8",
-      "test_non_fused_layer_unaffected",
-      "test_not_skipped_when_nothing_listed",
-      "test_partial_shards_raises",
-      "test_quant_method_dispatch_ignored",
-      "test_quant_method_dispatch_instantiation",
-      "test_quant_method_dispatch_mixed_mxfp4_mxfp8_experts",
-      "test_quant_method_dispatch_mxfp8_2d_block",
-      "test_quant_method_dispatch_mxfp8_canonical",
-      "test_quant_method_dispatch_target",
-      "test_quant_method_dispatch_unsupported",
-      "test_quark_config_has_no_model_specific_fused_mappings",
-      "test_quark_config_preserves_existing_packed_modules_mapping",
-      "test_quark_int4_canonicalizes_pack_for_kernel_layout",
-      "test_quark_int8_moe_scale_layout_flags",
-      "test_quark_mxfp4_non_gpt_oss_uses_standard_weight_layout",
-      "test_quark_should_ignore_layer_checks_children",
-      "test_quark_should_ignore_layer_rejects_partial_fused_matches",
-      "test_quark_w8a8_fp8_moe_per_block_rejects_misaligned_partition",
-      "test_quark_w8a8_fp8_moe_per_block_requires_dynamic_group_input",
-      "test_quark_w8a8_fp8_moe_per_block_weight_shapes",
-      "test_quark_w8a8_fp8_per_block_registers_weight_scale",
-      "test_quark_w8a8_mxfp8_moe_weight_shapes",
-      "test_substr_match_on_fused_name",
-      "test_suffix_match_at_module_boundary",
-      "test_unfused_shards_listed_is_skipped"
-    ],
     "tests/quantization/test_trtllm_nvfp4_hidden_dim_padding.py": [
       "test_moe_forward_shared_gets_packed_shared_input_under_inductor"
     ],
@@ -3455,8 +3164,7 @@
       "TestV2ToolContentToMelodyBlock::test_json_text_that_is_not_a_dict_is_treated_as_plain_text",
       "TestV2ToolContentToMelodyBlock::test_missing_text_field_treated_as_empty",
       "TestV2ToolContentToMelodyBlock::test_non_json_text_wrapped_under_content_key",
-      "TestV2ToolContentToMelodyBlock::test_unknown_block_type_returns_none",
-      "test_async_cohere_renderer_does_not_block_event_loop"
+      "TestV2ToolContentToMelodyBlock::test_unknown_block_type_returns_none"
     ],
     "tests/renderers/test_completions.py": [
       "TestMaxTokensNotReservation::test_auto_truncation_leaves_room_without_output_limit",
@@ -3863,8 +3571,6 @@
       "test_pcp_plan_deinterleave_restores_global_order",
       "test_persistent_topk_pads_surplus_with_negative_one",
       "test_sparse_dcp_attention_matches_global_topk_attention",
-      "test_sparse_decode_dcp_persistent_topk_matches_non_dcp",
-      "test_sparse_decode_dcp_short_context_matches_non_dcp",
       "test_sparse_prefill_dcp_metadata_host_extents_without_sync",
       "test_sparse_prefill_dcp_metadata_localizes_causal_bounds"
     ],
@@ -4033,7 +3739,6 @@
       "test_decode_rope_preserves_long_position_rounding",
       "test_extra_response_marker_restarts_final_page_offset",
       "test_flash_prefill_preserves_route_priors_and_gqa",
-      "test_flashinfer_plan_cache_is_bounded_without_invalidating_graphs",
       "test_page_coordinates_continue_across_prompt_and_response",
       "test_page_filter_excludes_other_page_remote_values",
       "test_paged_decode_graph_replay_tracks_requests_and_page_markers",
@@ -4175,8 +3880,6 @@
       "test_external_elastic_ep_calculates_target_expert_redundancy",
       "test_external_elastic_ep_late_rank_observes_epoch_error",
       "test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase",
-      "test_external_lb_completion_streaming",
-      "test_external_lb_single_completion",
       "test_validate_expert_capacity_on_every_rank"
     ],
     "tests/v1/e2e/general/test_async_scheduling_accuracy.py": [
@@ -4575,9 +4278,6 @@
       "test_normalize_pci_strips_0x_prefix",
       "test_normalize_pci_strips_whitespace",
       "test_normalize_pci_too_many_segments_raises"
-    ],
-    "tests/v1/kv_connector/nixl_integration/test_accuracy.py": [
-      "test_accuracy_threshold_is_one_sided"
     ],
     "tests/v1/kv_connector/unit/moriio/test_moriio_dcp_write.py": [
       "test_handshake_accepts_each_model_at_its_interleaves",
@@ -5211,7 +4911,6 @@
       "TestBidirectionalManager::test_failed_registration_drops_the_peer_session",
       "TestBidirectionalManager::test_late_fetch_after_reap_fails_immediately",
       "TestBidirectionalManager::test_lookup_before_handshake_ack_falls_back_to_local_prefill",
-      "TestBidirectionalManager::test_lookup_expiry_allows_zmq_reconnect",
       "TestBidirectionalManager::test_retired_unsent_fetch_releases_parked_producer_blocks",
       "TestBidirectionalManager::test_unanswered_lookup_falls_back_to_local_prefill",
       "TestBindHostPortDefaults::test_defaults_from_env_unset",
@@ -5513,7 +5212,6 @@
     ],
     "tests/v1/kv_offload/tiering/test_fs_tier.py": [
       "test_access_mode_sets_can_read_and_can_write",
-      "test_batch_lookup_c_extension",
       "test_cascade_store_emits_fs_event_through_tiering_manager",
       "test_events_disabled_by_default",
       "test_events_require_global_kv_events_flag",
@@ -5781,19 +5479,15 @@
     ],
     "tests/v1/simple_kv_offload/test_worker.py": [
       "test_build_params_src_access_order",
-      "test_cpu_caches_round_trip_on_pinned_host_buffer",
-      "test_deferred_store_waits_for_draft_forward",
       "test_disk_backend_alignment_only_required_for_direct_io",
       "test_explicit_cpu_blocks_bound_live_worker_allocation",
       "test_explicit_cpu_blocks_reject_heavier_worker_before_allocation",
       "test_mixed_page_byte_placement_is_dcp_invariant",
-      "test_no_forward_step_completes_cpu_store",
       "test_register_kv_cache_storage_with_trailing_padding",
       "test_register_mixed_page_sizes_in_one_cache_group",
       "test_register_mixed_page_sizes_odd_block_counts",
       "test_register_separate_kv_head_groups",
       "test_register_shared_kv_cache_storage",
-      "test_store_orders_after_compute_write",
       "test_transfer_hooks_pass_wait_event_for_store_only"
     ],
     "tests/v1/spec_decode/test_adaptive_verification.py": [
@@ -6173,7 +5867,6 @@
     "tests/v1/worker/test_spec_decode_embed_sharing_pp.py": [
       "test_drafter_with_distinct_weights_keeps_them",
       "test_drafter_without_own_embedding_gets_the_targets",
-      "test_m3_target_allocates_embedding_on_required_stage",
       "test_missing_target_embedding_raises_instead_of_running_on_garbage",
       "test_mtp_style_drafter_is_left_alone_under_pp",
       "test_nemotron_only_reports_loaded_mtp_weights"
@@ -6311,6 +6004,218 @@
       "test_target_only_speculative_watermarking_skips_draft_watermarker",
       "test_watermark_context_ignores_prefix_cache_bookkeeping",
       "test_watermarker_contract"
+    ]
+  },
+  "parameter_ids": {
+    "tests/kernels/attention/test_attention_selector.py::test_backend_selection": [
+      "cpu_CPU_ATTN_mla_F_blks16_dcpFalse",
+      "cuda_FLASHINFER_mla_F_blks16_dcpFalse",
+      "cuda_FLASHINFER_mla_F_blks16_dcpTrue",
+      "cuda_FLASH_ATTN_mla_F_blks16_dcpFalse",
+      "cuda_FLASH_ATTN_mla_F_blks16_dcpTrue",
+      "cuda_TRITON_MLA_mla_T_blks16_dcpFalse",
+      "cuda_TRITON_MLA_mla_T_blks16_dcpTrue",
+      "cuda_TRITON_MLA_mla_T_blks64_dcpFalse",
+      "cuda_TRITON_MLA_mla_T_blks64_dcpTrue"
+    ],
+    "tests/kernels/attention/test_attention_selector.py::test_fp32_fallback": [
+      "cpu",
+      "cuda"
+    ],
+    "tests/lora/test_fused_moe_lora_kernel.py::test_fused_moe_lora_kernel_large_rank_fallback": [
+      "cuda:0-dtype0-1-False-128",
+      "cuda:0-dtype0-1-False-256",
+      "cuda:0-dtype0-1-True-128",
+      "cuda:0-dtype0-1-True-256",
+      "cuda:0-dtype0-2-False-128",
+      "cuda:0-dtype0-2-False-256",
+      "cuda:0-dtype0-2-True-128",
+      "cuda:0-dtype1-1-False-128",
+      "cuda:0-dtype1-1-False-256",
+      "cuda:0-dtype1-1-True-128",
+      "cuda:0-dtype1-1-True-256",
+      "cuda:0-dtype1-2-False-128",
+      "cuda:0-dtype1-2-False-256",
+      "cuda:0-dtype1-2-True-128",
+      "cuda:0-dtype1-2-True-256"
+    ],
+    "tests/lora/test_layers.py::test_column_parallel_packed": [
+      "True-cuda:0-False-1-1",
+      "True-cuda:0-False-1-2",
+      "True-cuda:0-False-1-4",
+      "True-cuda:0-False-2-1",
+      "True-cuda:0-False-2-2",
+      "True-cuda:0-False-2-4",
+      "True-cuda:0-False-3-1",
+      "True-cuda:0-False-3-2",
+      "True-cuda:0-False-3-4",
+      "True-cuda:0-True-1-1",
+      "True-cuda:0-True-1-2",
+      "True-cuda:0-True-1-4",
+      "True-cuda:0-True-2-1",
+      "True-cuda:0-True-2-2",
+      "True-cuda:0-True-2-4",
+      "True-cuda:0-True-3-1",
+      "True-cuda:0-True-3-2",
+      "True-cuda:0-True-3-4"
+    ],
+    "tests/lora/test_layers.py::test_deepseek_fused_qkv_a_proj_lora_preserves_base_forward": [
+      "False-True-cuda:0",
+      "True-True-cuda:0"
+    ],
+    "tests/lora/test_layers.py::test_embeddings": [
+      "16.0-True-128000-cuda:0-1",
+      "16.0-True-128000-cuda:0-2",
+      "16.0-True-128000-cuda:0-4",
+      "16.0-True-32000-cuda:0-1",
+      "16.0-True-32000-cuda:0-2",
+      "16.0-True-32000-cuda:0-4",
+      "16.0-True-512-cuda:0-1",
+      "16.0-True-512-cuda:0-2",
+      "16.0-True-512-cuda:0-4",
+      "16.0-True-64000-cuda:0-1",
+      "16.0-True-64000-cuda:0-2",
+      "16.0-True-64000-cuda:0-4",
+      "None-True-128000-cuda:0-1",
+      "None-True-128000-cuda:0-2",
+      "None-True-128000-cuda:0-4",
+      "None-True-32000-cuda:0-1",
+      "None-True-32000-cuda:0-2",
+      "None-True-32000-cuda:0-4",
+      "None-True-512-cuda:0-1",
+      "None-True-512-cuda:0-2",
+      "None-True-512-cuda:0-4",
+      "None-True-64000-cuda:0-1",
+      "None-True-64000-cuda:0-2",
+      "None-True-64000-cuda:0-4"
+    ],
+    "tests/lora/test_layers.py::test_linear_parallel": [
+      "True-cuda:0-False-column-1",
+      "True-cuda:0-False-column-2",
+      "True-cuda:0-False-column-4",
+      "True-cuda:0-False-row-1",
+      "True-cuda:0-False-row-2",
+      "True-cuda:0-False-row-4",
+      "True-cuda:0-True-column-1",
+      "True-cuda:0-True-column-2",
+      "True-cuda:0-True-column-4",
+      "True-cuda:0-True-row-1",
+      "True-cuda:0-True-row-2",
+      "True-cuda:0-True-row-4"
+    ],
+    "tests/lora/test_layers.py::test_linear_replicated": [
+      "True-cuda:0-1",
+      "True-cuda:0-2",
+      "True-cuda:0-4"
+    ],
+    "tests/lora/test_layers.py::test_lm_head_logits_processor": [
+      "None-True-256512-cuda:0-1",
+      "None-True-256512-cuda:0-2",
+      "None-True-256512-cuda:0-4",
+      "None-True-258048-cuda:0-1",
+      "None-True-258048-cuda:0-2",
+      "None-True-258048-cuda:0-4",
+      "None-True-64000-cuda:0-1",
+      "None-True-64000-cuda:0-2",
+      "None-True-64000-cuda:0-4",
+      "head_dtype1-True-256512-cuda:0-1",
+      "head_dtype1-True-256512-cuda:0-2",
+      "head_dtype1-True-256512-cuda:0-4",
+      "head_dtype1-True-258048-cuda:0-1",
+      "head_dtype1-True-258048-cuda:0-2",
+      "head_dtype1-True-258048-cuda:0-4",
+      "head_dtype1-True-64000-cuda:0-1",
+      "head_dtype1-True-64000-cuda:0-2",
+      "head_dtype1-True-64000-cuda:0-4"
+    ],
+    "tests/lora/test_layers.py::test_merged_column_parallel_variable_slice": [
+      "True-cuda:0-3-1",
+      "True-cuda:0-3-2",
+      "True-cuda:0-3-4",
+      "True-cuda:0-5-1",
+      "True-cuda:0-5-2",
+      "True-cuda:0-5-4"
+    ],
+    "tests/lora/test_layers.py::test_replicated_lora_preserves_base_forward_for_subclasses": [
+      "True-cuda:0"
+    ],
+    "tests/models/glm5next/test_kda_prefill_conv.py::test_planar_conv_bias_and_bf16_weights": [
+      "auto-bf16",
+      "auto-bias-bf16",
+      "regs-bf16",
+      "regs-bias-bf16"
+    ],
+    "tests/models/glm5next/test_kda_prefill_conv.py::test_planar_conv_matches_causal_conv1d": [
+      "DS-h12-all_short",
+      "DS-h12-trailing_short",
+      "DS-h16-auto-all_short",
+      "DS-h16-auto-trailing_short",
+      "DS-h16-regs-all_short",
+      "DS-h16-regs-trailing_short",
+      "DS-h2-all_short",
+      "DS-h2-trailing_short",
+      "DS-h64-auto-all_short",
+      "DS-h64-regs-all_short",
+      "SD-h12-all_short",
+      "SD-h12-trailing_short",
+      "SD-h16-auto-all_short",
+      "SD-h16-auto-trailing_short",
+      "SD-h16-regs-all_short",
+      "SD-h16-regs-trailing_short",
+      "SD-h2-all_short",
+      "SD-h2-trailing_short",
+      "SD-h64-auto-all_short",
+      "SD-h64-regs-all_short"
+    ],
+    "tests/models/glm5next/test_kda_prefill_conv.py::test_planar_prefill_conv_matches_stock_in_layer": [
+      "0-DS-triton",
+      "0-SD-triton",
+      "3-DS-triton",
+      "3-SD-triton"
+    ],
+    "tests/models/inkling2/test_attention.py::test_portable_attention_dequantizes_kv_before_mma": [
+      "0-1-1-cache_dtype0",
+      "0-1-3-cache_dtype0",
+      "0-37-1-cache_dtype0",
+      "0-8-1-cache_dtype0",
+      "0-8-3-cache_dtype0",
+      "1024-1-1-cache_dtype0",
+      "1024-1-3-cache_dtype0",
+      "1024-37-1-cache_dtype0",
+      "1024-8-1-cache_dtype0",
+      "1024-8-3-cache_dtype0"
+    ],
+    "tests/models/kimi_k3/test_kda.py::test_triton_kda_checkpoint_correctness": [
+      "state_dtype0-fla",
+      "state_dtype0-kimi_nvidia",
+      "state_dtype1-fla",
+      "state_dtype1-kimi_nvidia"
+    ],
+    "tests/v1/attention/test_unlimited_ocr2.py::test_chunked_prefill_matches_full_prompt_across_page_and_block_boundaries": [
+      "FLASHINFER"
+    ],
+    "tests/v1/attention/test_unlimited_ocr2.py::test_flash_prefill_preserves_route_priors_and_gqa": [
+      "dtype0-FLASHINFER-None",
+      "dtype1-FLASHINFER-None"
+    ],
+    "tests/v1/attention/test_unlimited_ocr2.py::test_paged_decode_graph_replay_tracks_requests_and_page_markers": [
+      "16-dtype2-FLASHINFER-None-False",
+      "16-dtype2-FLASHINFER-None-True",
+      "32-dtype2-FLASHINFER-None-False",
+      "32-dtype2-FLASHINFER-None-True"
+    ],
+    "tests/v1/attention/test_unlimited_ocr2.py::test_paged_decode_large_physical_cache_offsets": [
+      "FLASHINFER"
+    ],
+    "tests/v1/attention/test_unlimited_ocr2.py::test_recomputed_output_remains_outside_remote_input_prefix": [
+      "1-False-FLASHINFER",
+      "1-True-FLASHINFER",
+      "2-False-FLASHINFER",
+      "2-True-FLASHINFER"
+    ],
+    "tests/v1/engine/test_engine_args.py::test_multi_connector_kv_cache_access": [
+      "children0-0",
+      "children1-5"
     ]
   }
 }
