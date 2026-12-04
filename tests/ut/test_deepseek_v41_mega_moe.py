@@ -875,6 +875,7 @@ def test_megamoe_api_int8_pins_pre_dispatch_group_size(modules, monkeypatch):
     [
         ("fp4xfp4", "swiglu"),
         ("fp8xfp4", "swiglu"),
+        ("bf16xfp4", "swiglu"),
         ("fp4xfp4", "situ"),
         ("fp8xfp4", "situ"),
         ("bf16xfp4", "situ"),

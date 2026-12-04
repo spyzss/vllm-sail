@@ -46,7 +46,7 @@ MEGA_MOE_FORMATS = {
     "bf16xfp4": MegaMoEFormat(
         "bf16_fp4_mega_moe",
         "transform_weights_for_w4a16_mega_moe",
-        ("situ",),
+        ("swiglu", "situ"),
         256,
         256,
         128,
