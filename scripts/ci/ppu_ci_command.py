@@ -27,21 +27,24 @@ CI_REUSE_FILES = set(
     "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
     "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py "
     "scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
+    "scripts/ci/ppu_k8s_pod_entrypoint.sh "
     "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh "
     "requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml "
     "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml "
     "tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
 )
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
-SKIP_PPU_PREFIXES = ("docs/", ".github/ISSUE_TEMPLATE/", "LICENSES/", ".agents/")
-SKIP_PPU_FILES = set(
-    ".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md "
-    ".gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md "
-    "LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md "
-    "benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml "
-    "tests/e2e/models/_golden/README.md tests/e2e/perf/baselines/README.md "
-    "tests/ppu/AUTHORING.md tests/ppu/README.md".split()
+SKIP_PPU_PREFIXES = tuple(
+    "docs/ .github/ISSUE_TEMPLATE/ LICENSES/ .agents/ tests/ut/fixtures/".split()
 )
+SKIP_PPU_FILES = {
+    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/recipe-validate.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
+    *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
+    *(
+        f"tests/ut/test_{n}.py"
+        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_nightly_legacy_summary ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge upstream_reuse_harness".split()
+    ),
+}
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(
     rf"PPU PR #([1-9][0-9]*) @ ([0-9a-f]{{40}}) by ({LOGIN}) \(comment ([1-9][0-9]*)\)"

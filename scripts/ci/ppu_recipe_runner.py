@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
 from pathlib import Path
 from threading import Timer
@@ -125,6 +126,24 @@ def _probe_ready(port: int, expected_served_name: str) -> bool:
     except (URLError, OSError, ValueError):
         return False
     return False
+
+
+@contextmanager
+def defer_termination_signals() -> Iterator[list[int]]:
+    """Record termination while owned-process state is being made durable."""
+    pending: list[int] = []
+
+    def interrupted(signum: int, _frame: Any) -> None:
+        pending.append(signum)
+
+    previous = {
+        sig: signal.signal(sig, interrupted) for sig in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield pending
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _stop_server(

@@ -320,6 +320,9 @@ def test_fp4_avg_metadata_extra_matches_the_schedule_assert():
     from vllm_sail.utils import deep_gemm
 
     assert deep_gemm.fp4_avg_metadata_extra(3) == (3, 4, 128, torch.int8)
+    assert deep_gemm.fp4_avg_metadata_extra(3, 8) == (3, 8, 128, torch.int8)
+    with pytest.raises(ValueError, match="got 16"):
+        deep_gemm.fp4_avg_metadata_extra(3, 16)
 
 
 @pytest.mark.requires_runtime

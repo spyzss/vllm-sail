@@ -56,9 +56,6 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-build.yaml
-    secrets:
-      ci_registry_username: ${{ github.event_name != 'pull_request' && secrets.RELEASE_USERNAME || '' }}
-      ci_registry_token: ${{ github.event_name != 'pull_request' && secrets.RELEASE_TOKEN || '' }}
     with:
       pr_head_sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
