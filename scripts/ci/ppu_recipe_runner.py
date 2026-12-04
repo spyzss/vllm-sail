@@ -687,6 +687,21 @@ def _launch_resolved_server(
         log_fh.close()
 
 
+def _apply_model_dir_override(
+    resolved: dict[str, Any], model_dir: Path | None
+) -> dict[str, Any]:
+    if model_dir is None:
+        return resolved
+    override = str(model_dir)
+    updated = dict(resolved)
+    updated["resolved_model"] = override
+    argv = list(resolved["argv"])
+    if len(argv) >= 3 and argv[:2] == ["vllm", "serve"]:
+        argv[2] = override
+    updated["argv"] = argv
+    return updated
+
+
 def _attempt_fast_sanity_once(
     *,
     recipe_path: Path,
@@ -695,6 +710,7 @@ def _attempt_fast_sanity_once(
     preset: str | None,
     assets_map: Path | None,
     model_dir: Path | None = None,
+    override_model_path: bool = False,
     port: int,
     ready_timeout: int,
     layer_override: int | None,
@@ -716,6 +732,8 @@ def _attempt_fast_sanity_once(
         port=port,
         served_model_name=base_name,
     )
+    if override_model_path:
+        resolved = _apply_model_dir_override(resolved, model_dir)
     log_path = results_dir / f"vllm_serve_{label}.log"
     proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
@@ -786,6 +804,7 @@ def run_fast_sanity(
     policy_path: Path,
     results_dir: Path,
     assets_map: Path | None = None,
+    model_dir: Path | None = None,
     variant: str | None = None,
     preset: str | None = None,
     port: int = 9985,
@@ -815,6 +834,7 @@ def run_fast_sanity(
         preset=preset,
         layer_override=None,
         assets_map_path=assets_map,
+        model_dir=model_dir,
         port=port,
     )
     effective_env = {
@@ -831,9 +851,11 @@ def run_fast_sanity(
         raise ValidationError(
             f"run_fast_sanity requires OpenAI HTTP server: {incompat_reason}"
         )
-    model_dir = resolve_local_checkpoint_dir(
-        base_resolved["resolved_model"], env=effective_env
-    )
+    explicit_model_dir = model_dir is not None
+    if model_dir is None:
+        model_dir = resolve_local_checkpoint_dir(
+            base_resolved["resolved_model"], env=effective_env
+        )
     layer_inference: dict[str, Any] | None = None
     effective_layers: int | None
     if configured_layers == "auto":
@@ -861,6 +883,7 @@ def run_fast_sanity(
             preset=preset,
             assets_map=assets_map,
             model_dir=model_dir,
+            override_model_path=explicit_model_dir,
             port=port,
             ready_timeout=ready_timeout,
             layer_override=two_l,
@@ -897,6 +920,7 @@ def run_fast_sanity(
             preset=preset,
             assets_map=assets_map,
             model_dir=model_dir,
+            override_model_path=explicit_model_dir,
             port=port + (1 if attempts else 0),
             ready_timeout=ready_timeout,
             layer_override=None,
@@ -1027,6 +1051,7 @@ def run_model_sanity(
     policy_path: Path,
     results_dir: Path,
     assets_map: Path | None = None,
+    model_dir: Path | None = None,
     variant: str | None = None,
     preset: str | None = None,
     port: int = 9985,
@@ -1074,9 +1099,11 @@ def run_model_sanity(
         variant=variant,
         preset=preset,
         assets_map_path=assets_map,
+        model_dir=model_dir,
         port=port,
         served_model_name=f"recipe-ms-{secrets.token_hex(4)}",
     )
+    resolved = _apply_model_dir_override(resolved, model_dir)
     ms_effective_env = {
         **os.environ,
         **{k: str(v) for k, v in resolved.get("server_env", {}).items()},
@@ -1314,17 +1341,71 @@ def run_model_sanity(
         _stop_server(proc)
 
 
+def _list_model_policies(policy_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = policy_dir or (REPO_ROOT / "tests" / "ppu" / "policy" / "models")
+    items: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return items
+    for path in sorted(root.glob("*.yaml")):
+        doc = _load_yaml(path)
+        items.append(
+            {
+                "slug": path.stem,
+                "model_id": doc.get("model_id", ""),
+                "hardware": doc.get("hardware", ""),
+                "variant": doc.get("variant", "default"),
+                "recipe": doc.get("recipe", ""),
+                "policy": str(path.relative_to(REPO_ROOT))
+                if path.is_relative_to(REPO_ROOT)
+                else str(path),
+                "tiers": sorted((doc.get("tiers") or {}).keys()),
+            }
+        )
+    return items
+
+
+def _resolve_model_slug(slug: str) -> tuple[Path, Path]:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", slug):
+        raise ValidationError(f"invalid --model slug: {slug!r}")
+    policy_path = REPO_ROOT / "tests" / "ppu" / "policy" / "models" / f"{slug}.yaml"
+    if not policy_path.is_file():
+        available = ", ".join(item["slug"] for item in _list_model_policies())
+        raise ValidationError(f"unknown --model slug {slug!r}; available: {available}")
+    policy = _load_yaml(policy_path)
+    recipe_rel = policy.get("recipe")
+    if not isinstance(recipe_rel, str) or not recipe_rel:
+        raise ValidationError(f"{policy_path}: missing recipe path")
+    recipe_path = REPO_ROOT / recipe_rel
+    return recipe_path, policy_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run PPU recipe fast_sanity / model_sanity"
     )
-    parser.add_argument("--recipe", type=Path, required=True)
-    parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument(
-        "--tier", choices=["fast_sanity", "model_sanity"], required=True
+        "--list",
+        action="store_true",
+        help="List available model policy slugs and exit",
     )
-    parser.add_argument("--results-dir", type=Path, required=True)
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Policy slug under tests/ppu/policy/models/ (auto-resolves --recipe and --policy)",
+    )
+    parser.add_argument("--recipe", type=Path, default=None)
+    parser.add_argument("--policy", type=Path, default=None)
+    parser.add_argument(
+        "--tier", choices=["fast_sanity", "model_sanity"], default="fast_sanity"
+    )
+    parser.add_argument("--results-dir", type=Path, default=None)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve argv/env and print JSON without launching vllm serve",
+    )
     parser.add_argument("--assets-map", type=Path, default=None)
+    parser.add_argument("--model-dir", type=Path, default=None)
     parser.add_argument("--variant", default=None)
     parser.add_argument("--preset", default=None)
     parser.add_argument("--port", type=int, default=9985)
@@ -1341,12 +1422,71 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-devices", type=int, default=None)
     args = parser.parse_args(argv)
 
+    if args.list:
+        for item in _list_model_policies():
+            tiers = ",".join(item["tiers"])
+            print(f"{item['slug']}\t{item['hardware']}\t{item['model_id']}\t[{tiers}]")
+        return 0
+
+    if args.model is not None:
+        if args.recipe is not None or args.policy is not None:
+            parser.error("--model cannot be combined with --recipe or --policy")
+        recipe_path, policy_path = _resolve_model_slug(args.model)
+    else:
+        if args.recipe is None or args.policy is None:
+            parser.error("either --model or both --recipe and --policy are required")
+        recipe_path, policy_path = args.recipe, args.policy
+
+    if args.dry_run:
+        policy = _load_yaml(policy_path)
+        eff_variant = (
+            args.variant
+            if args.variant is not None
+            else policy.get("variant", "default")
+        )
+        resolved = resolve_recipe(
+            recipe_path,
+            policy_path=policy_path,
+            tier=args.tier,
+            variant=eff_variant,
+            preset=args.preset,
+            assets_map_path=args.assets_map,
+            model_dir=args.model_dir,
+            port=args.port,
+        )
+        resolved = _apply_model_dir_override(resolved, args.model_dir)
+        print(
+            json.dumps(
+                {
+                    "recipe": str(recipe_path),
+                    "policy": str(policy_path),
+                    "tier": args.tier,
+                    "model_id": policy.get("model_id"),
+                    "variant": resolved["variant"],
+                    "preset": resolved["preset"],
+                    "ppu_count": resolved["ppu_count"],
+                    "resolved_model": resolved["resolved_model"],
+                    "argv": resolved["argv"],
+                    "server_env": resolved.get("server_env", {}),
+                    "runtime_env": resolved.get("runtime_env", {}),
+                    "config_digest": resolved["config_digest"],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.results_dir is None:
+        parser.error("--results-dir is required unless --list or --dry-run is set")
+
     if args.tier == "fast_sanity":
         res = run_fast_sanity(
-            recipe_path=args.recipe,
-            policy_path=args.policy,
+            recipe_path=recipe_path,
+            policy_path=policy_path,
             results_dir=args.results_dir,
             assets_map=args.assets_map,
+            model_dir=args.model_dir,
             variant=args.variant,
             preset=args.preset,
             port=args.port,
@@ -1358,10 +1498,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         res = run_model_sanity(
-            recipe_path=args.recipe,
-            policy_path=args.policy,
+            recipe_path=recipe_path,
+            policy_path=policy_path,
             results_dir=args.results_dir,
             assets_map=args.assets_map,
+            model_dir=args.model_dir,
             variant=args.variant,
             preset=args.preset,
             port=args.port,

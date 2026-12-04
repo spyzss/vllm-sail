@@ -1,7 +1,7 @@
 name: PPU kernel performance
 
-# Called by kernel-perf-label.yaml (label trigger), perf-regression.yaml
-# (weekly/manual), and ppu-debug.yaml (manual).
+# Called by kernel-perf.yaml (PR label, weekly schedule, manual dispatch)
+# and ppu-debug.yaml (manual).
 
 on:
   workflow_call:

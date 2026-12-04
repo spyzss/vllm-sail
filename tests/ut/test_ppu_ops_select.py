@@ -877,3 +877,13 @@ def test_qualified_environment_requires_evidence(selector):
     env["qualified"] = True
     with pytest.raises(ValueError):
         selector.validate_environment(env)
+
+
+def test_discover_catalog_excludes_perf_and_models_suites(selector):
+    cfg = json.loads(CONFIG.read_text())
+    discovered = selector.discover_catalog(cfg, ROOT)
+    tests = [entry["test"] for entry in cfg["test_catalog"]]
+    assert not any(t.startswith("tests/e2e/perf/") for t in discovered), discovered
+    assert not any(t.startswith("tests/e2e/models/") for t in discovered), discovered
+    assert not any(t.startswith("tests/e2e/perf/") for t in tests), tests
+    assert not any(t.startswith("tests/e2e/models/") for t in tests), tests

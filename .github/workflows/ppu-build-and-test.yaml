@@ -99,7 +99,6 @@ jobs:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
       upstream_reuse: ${{ steps.reuse.outputs.supported }}
-      recipe_sanity: ${{ steps.recipe.outputs.supported }}
       recipe_matrix: ${{ steps.recipe_matrix.outputs.recipe_matrix }}
       recipe_allow_empty: ${{ steps.recipe_matrix.outputs.allow_empty }}
       ready_epoch: ${{ steps.ready.outputs.ready_epoch }}
@@ -169,35 +168,11 @@ jobs:
             echo supported=false >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Detect Recipe Fast Sanity support
-        id: recipe
-        env:
-          SOURCE_DIR: ${{ steps.workspace.outputs.source }}
-        run: |
-          ci_dir="${SOURCE_DIR}/scripts/ci"
-          # Inspect the selector's dispatch branch without executing candidate code.
-          if [[ -f "$ci_dir/ppu_e2e_recipe_sanity.sh" &&
-                -f "$ci_dir/ppu_recipe.py" &&
-                -f "$ci_dir/ppu_recipe_runner.py" &&
-                -f "$ci_dir/ppu_recipe_retention.py" &&
-                -f "$ci_dir/ppu_runtime_container.sh" &&
-                -f "$ci_dir/ppu_e2e_select.py" &&
-                -d "${SOURCE_DIR}/tests/ppu/recipes" &&
-                -d "${SOURCE_DIR}/tests/ppu/policy/models" ]] &&
-             grep -Eq '^[[:space:]]*recipe-sanity\)' "$ci_dir/ppu_runtime_container.sh" &&
-             grep -Eq "^[[:space:]]*(if|elif)[[:space:]]+.*argv\\[0\\][[:space:]]*==[[:space:]]*['\"]--recipes['\"][[:space:]]*:" \
-               "$ci_dir/ppu_e2e_select.py"; then
-            echo supported=true >> "$GITHUB_OUTPUT"
-          else
-            echo supported=false >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Resolve fast sanity matrix
         id: recipe_matrix
         if: >-
           ${{ !inputs.skip_device_tests &&
-          (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
-          steps.recipe.outputs.supported == 'true' }}
+          (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') }}
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
@@ -347,33 +322,6 @@ jobs:
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
 
-  model-tests:
-    name: PPU model tests
-    needs: [runtime-image, build]
-    if: >-
-      ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
-      needs.runtime-image.result == 'success' &&
-      needs.runtime-image.outputs.recipe_sanity == 'false' &&
-      (github.event_name != 'pull_request' ||
-      ((((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-      github.event.label.name == 'ci-preview')) &&
-      !github.event.pull_request.draft &&
-      contains(github.event.pull_request.labels.*.name, 'ci-preview'))) &&
-      (needs.build.result == 'success' ||
-      (needs.build.result == 'skipped' &&
-      (inputs.existing_build_run_id || '') != '' &&
-      (inputs.wheel_source_sha || '') != '')) }}
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-model-tests.yaml
-    with:
-      pr_mode: true
-      pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
-      build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
-      wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
-
   recipe-sanity:
     name: PPU recipe fast sanity
     needs: [runtime-image, build]
@@ -382,7 +330,6 @@ jobs:
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       !inputs.skip_device_tests &&
       needs.runtime-image.result == 'success' &&
-      needs.runtime-image.outputs.recipe_sanity == 'true' &&
       needs.runtime-image.outputs.recipe_matrix != '{"include":[]}' &&
       (github.event_name != 'pull_request' ||
       ((((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
@@ -434,7 +381,7 @@ jobs:
 
   gate:
     name: PPU CI gate
-    needs: [runtime-image, build, pin-unit-tests, model-tests, recipe-sanity, upstream-reuse]
+    needs: [runtime-image, build, pin-unit-tests, recipe-sanity, upstream-reuse]
     if: >-
       ${{ always() &&
       (github.event_name != 'pull_request' ||
@@ -442,7 +389,7 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ${{ inputs.skip_ppu && 'ubuntu-latest' || '8-ppu-m890p' }}
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - name: Require every PPU stage to succeed
@@ -454,7 +401,7 @@ jobs:
           EXISTING_BUILD_RUN_ID: ${{ inputs.existing_build_run_id || '' }}
           WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || '' }}
         run: |
-          python - <<'PYTHON'
+          python3 - <<'PYTHON'
           import json
           import os
 
@@ -479,10 +426,6 @@ jobs:
           if build != "success" and not (build == "skipped" and reuse):
               raise SystemExit(f"build did not succeed or use validated wheels: {build}")
           skip_device_tests = os.environ["SKIP_DEVICE_TESTS"] == "true"
-          recipe_sanity_supported = (
-              results["runtime-image"].get("outputs", {}).get("recipe_sanity")
-              != "false"
-          )
           recipe_matrix = (
               results["runtime-image"].get("outputs", {}).get("recipe_matrix") or ""
           )
@@ -495,7 +438,7 @@ jobs:
               results["runtime-image"].get("outputs", {}).get("upstream_reuse")
               != "false"
           )
-          for job in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
+          for job in ("pin-unit-tests", "recipe-sanity", "upstream-reuse"):
               result = results.get(job, {}).get("result")
               if skip_device_tests and result == "skipped":
                   continue
@@ -506,9 +449,6 @@ jobs:
               ):
                   print("upstream-reuse skipped: source has no scripts/ci/ppu_upstream_reuse.sh")
                   continue
-              if job == "recipe-sanity" and not recipe_sanity_supported and result == "skipped":
-                  print("recipe-sanity skipped: source does not support Recipe Fast Sanity")
-                  continue
               if (
                   job == "recipe-sanity"
                   and recipe_matrix == '{"include":[]}'
@@ -517,8 +457,6 @@ jobs:
                   and result == "skipped"
               ):
                   print("recipe-sanity skipped: no impacted fast_sanity models")
-                  continue
-              if job == "model-tests" and recipe_sanity_supported and result == "skipped":
                   continue
               if result != "success":
                   raise SystemExit(f"{job} did not succeed: {result}")

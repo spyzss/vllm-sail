@@ -162,6 +162,7 @@ def test_rejects_inputs_the_kernel_cannot_address(
     assert not kernels._force_init_local_scores_kernel.launches
 
 
+@pytest.mark.requires_runtime
 def test_clamp_keeps_ascending_causal_ids_with_a_negative_tail():
     torch = pytest.importorskip("torch")
     from vllm_sail.models.minimax_m3_msa.common import clamp_topk_to_causal

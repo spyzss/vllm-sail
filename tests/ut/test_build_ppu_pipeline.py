@@ -266,21 +266,20 @@ def test_build_workflow_uses_script_and_retains_artifacts() -> None:
     import yaml
 
     ops = yaml.safe_load((WORKFLOW.parent / "ppu-ops-tests.yaml").read_text())["jobs"]
-    for job in (yaml.safe_load(text)["jobs"]["build"], ops["ops-build"]):
-        uploads = {
-            step["with"]["name"]: step["with"]
-            for step in job["steps"]
-            if step.get("uses") == "actions/upload-artifact@v4"
-        }
-        assert set(uploads) == {
-            "ppu-wheels-${{ github.run_id }}",
-            "ppu-build-diagnostics-${{ github.run_id }}",
-        }
-        assert all(config["retention-days"] == 14 for config in uploads.values())
-        assert all(config["overwrite"] is True for config in uploads.values())
-        assert (
-            uploads["ppu-wheels-${{ github.run_id }}"]["if-no-files-found"] == "error"
-        )
+    assert ops["ops-build"]["uses"] == "./.github/workflows/_ppu-build.yaml"
+    job = yaml.safe_load(text)["jobs"]["build"]
+    uploads = {
+        step["with"]["name"]: step["with"]
+        for step in job["steps"]
+        if step.get("uses") == "actions/upload-artifact@v4"
+    }
+    assert set(uploads) == {
+        "ppu-wheels-${{ github.run_id }}",
+        "ppu-build-diagnostics-${{ github.run_id }}",
+    }
+    assert all(config["retention-days"] == 14 for config in uploads.values())
+    assert all(config["overwrite"] is True for config in uploads.values())
+    assert uploads["ppu-wheels-${{ github.run_id }}"]["if-no-files-found"] == "error"
     for job, name in (
         ("detect-ops-changes", "changes"),
         ("select-ops-tests", "selection"),
@@ -502,7 +501,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "ppu-pr-nightly.yaml": "build",
         "ppu-recipe-fast-sanity.yaml": "build",
         "nightly-wheels.yaml": "build",
-        "perf-regression.yaml": "build",
     }
     for name, job_name in trusted_callers.items():
         jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
@@ -510,6 +508,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
             "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
         }
+    kp_jobs = yaml.safe_load((WORKFLOW.parent / "kernel-perf.yaml").read_text())["jobs"]
+    assert kp_jobs["build"]["secrets"] == {
+        "ci_registry_username": "${{ github.event_name != 'pull_request' && secrets.RELEASE_USERNAME || '' }}",
+        "ci_registry_token": "${{ github.event_name != 'pull_request' && secrets.RELEASE_TOKEN || '' }}",
+    }
     trusted_checkout_workflows = {
         "_ppu-recipe-model-sanity.yaml",
         "ppu-accuracy-nightly.yaml",
@@ -518,7 +521,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     leaf_script_workflows = {
         "_ppu-accuracy-tests.yaml",
         "_ppu-kernel-perf.yaml",
-        "_ppu-model-tests.yaml",
         "_ppu-pin-ut.yaml",
         "_ppu-recipe-fast-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
@@ -560,18 +562,10 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "ci_registry_username": "${{ secrets.ci_registry_username }}",
         "ci_registry_token": "${{ secrets.ci_registry_token }}",
     }
-    preview = yaml.safe_load((WORKFLOW.parent / "kernel-perf-label.yaml").read_text())
-    build_job = next(
-        job
-        for job in preview["jobs"].values()
-        if job.get("uses") == "./.github/workflows/_ppu-build.yaml"
-    )
-    assert "secrets" not in build_job
-    for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
+    for job in ("pin-unit-tests", "recipe-sanity"):
         assert "image" not in pipeline["jobs"][job]["with"]
     for name in (
         "_ppu-pin-ut.yaml",
-        "_ppu-model-tests.yaml",
         "_ppu-recipe-fast-sanity.yaml",
         "ppu-debug.yaml",
     ):
@@ -1326,7 +1320,7 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         image_stack.main()
 
 
-@pytest.mark.parametrize("script", ["ppu_pin_ut.sh", "ppu_e2e_smoke.sh"])
+@pytest.mark.parametrize("script", ["ppu_pin_ut.sh"])
 def test_runtime_scripts_capture_same_image_stack_before_installing_wheels(script):
     text = (ROOT / "scripts/ci" / script).read_text()
     capture = text.index('ppu_image_stack.py" capture')
@@ -1339,7 +1333,6 @@ def test_runtime_scripts_capture_same_image_stack_before_installing_wheels(scrip
 @pytest.mark.parametrize(
     ("script", "package", "extra"),
     [
-        ("ppu_e2e_smoke.sh", "transformers", ""),
         ("ppu_upstream_reuse.sh", "transformers", ""),
         ("ppu_pin_ut.sh", "nvtx", "profiling"),
     ],

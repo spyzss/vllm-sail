@@ -8429,3 +8429,31 @@ def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
     assert ppu_recipe.render_ci_matrix_markdown() == (
         ROOT / "tests" / "ppu" / "README.md"
     ).read_text(encoding="utf-8")
+
+
+def test_recipe_runner_manual_cli_list_and_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert ppu_recipe_runner.main(["--list"]) == 0
+    listed = capsys.readouterr().out
+    assert "deepseek-v4-flash\t" in listed
+
+    local_ckpt = tmp_path / "ckpt"
+    local_ckpt.mkdir()
+    rc = ppu_recipe_runner.main(
+        [
+            "--model",
+            "deepseek-v4-flash",
+            "--tier",
+            "fast_sanity",
+            "--model-dir",
+            str(local_ckpt),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["model_id"] == "deepseek-ai/DeepSeek-V4-Flash"
+    assert payload["tier"] == "fast_sanity"
+    assert payload["resolved_model"] == str(local_ckpt)
+    assert payload["argv"][:3] == ["vllm", "serve", str(local_ckpt)]

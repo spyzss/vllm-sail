@@ -1,0 +1,76 @@
+name: Kernel Perf
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+  format('Kernel Perf PR #{0} @ {1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
+  format('Kernel Perf ({0})', github.event_name) }}
+
+# Unified M890P kernel performance workflow.
+#
+# Triggers:
+#   - pull_request (labeled / synchronize / reopened on main): fires only for
+#     non-draft PRs carrying the `kernel-perf` label (not part of /ci run).
+#   - schedule (Monday 20:00 UTC = Tuesday 04:00 CST) & workflow_dispatch:
+#     weekly/manual regression check against reviewed golden baselines.
+#
+# Every run builds fresh wheels via _ppu-build.yaml and delegates execution to
+# _ppu-kernel-perf.yaml on the bare-metal 8-ppu-m890p runner pool.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+  # Weekly Monday 20:00 UTC = Tuesday 04:00 CST.
+  schedule:
+    - cron: "0 20 * * 1"
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+concurrency:
+  # Route non-matching PR events (e.g. adding an unrelated label) to a unique
+  # per-run group so cancel-in-progress never aborts an active kernel-perf run.
+  group: >-
+    ${{ github.event_name != 'pull_request' &&
+    format('kernel-perf-{0}', github.ref) ||
+    ((!github.event.pull_request.draft &&
+    contains(github.event.pull_request.labels.*.name, 'kernel-perf') &&
+    (github.event.action != 'labeled' ||
+    github.event.label.name == 'kernel-perf')) &&
+    format('kernel-perf-pr-{0}', github.event.pull_request.number) ||
+    format('kernel-perf-skip-{0}', github.run_id)) }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: PPU wheel build (kernel-perf)
+    if: >-
+      ${{ github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'kernel-perf') &&
+      (github.event.action != 'labeled' ||
+      github.event.label.name == 'kernel-perf')) }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-build.yaml
+    secrets:
+      ci_registry_username: ${{ github.event_name != 'pull_request' && secrets.RELEASE_USERNAME || '' }}
+      ci_registry_token: ${{ github.event_name != 'pull_request' && secrets.RELEASE_TOKEN || '' }}
+    with:
+      pr_head_sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+  kernel-perf:
+    name: Kernel Perf (890P)
+    needs: build
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-kernel-perf.yaml
+    with:
+      pr_mode: ${{ github.event_name == 'pull_request' }}
+      pr_head_sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      build_run_id: ${{ github.run_id }}
+      wheel_source_sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}

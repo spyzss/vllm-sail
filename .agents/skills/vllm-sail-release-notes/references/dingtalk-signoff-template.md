@@ -24,7 +24,7 @@
 
 > *Zhenwu 810E has no automated GitHub CI runner; all 810E verification entries must be supplied and signed off from internal testing on `<TAG>` wheels.*
 
-- [ ] **Confirm `<TAG>` Zhenwu 810E verified matrix** (fill the table below or attach a `ppu_sanity.py` summary):
+- [ ] **Confirm `<TAG>` Zhenwu 810E verified matrix** (fill the table below or attach a `ppu_recipe_runner.py` summary):
 
 | Model | Precision / Quantization | Cards & Parallelism | Key Features (MTP / DSpark / Prefix Cache) | Checks Passed (Serve / Gen / Accuracy) | Status (`Verified` / `Experimental`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |

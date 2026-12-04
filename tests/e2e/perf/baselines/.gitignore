@@ -1,6 +1,6 @@
 # Machine-written perf baselines.
 #
-# README.md here and .github/workflows/perf-regression.yaml both state that no
+# README.md here and .github/workflows/kernel-perf.yaml both state that no
 # `*.json` is committed and that a baseline is "never auto-committed": the first
 # run on a chip writes `status="pending"` numbers that only become a baseline
 # after a human reviews the uploaded artifact and flips them to `"confirmed"`.

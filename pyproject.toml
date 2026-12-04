@@ -97,6 +97,10 @@ pythonpath = ["."]
 addopts = ["--import-mode=importlib"]
 markers = [
     "ppu: requires real PPU hardware (skipped when absent)",
+    "cap80: requires ZW-810E (compute capability 8.0) hardware",
+    "cap89: requires ZW-890P (compute capability 8.9) hardware",
+    "perf: performance benchmark / regression suite (excluded from functional runs)",
+    "model_e2e: full-model end-to-end test requiring real checkpoints and multi-device PPU",
     "upstream_source: checks the source selected by VLLM_SOURCE_ROOT without importing vLLM",
     "requires_runtime: needs installed torch/vLLM, plugin distribution or accelerator runtime",
 ]

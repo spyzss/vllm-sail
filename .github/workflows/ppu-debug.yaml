@@ -16,13 +16,8 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, accuracy-tests, kernel-perf]
+        options: [both, pin-ut, accuracy-tests, kernel-perf]
         default: both
-      models:
-        description: Comma-separated smoke model catalog keys
-        required: false
-        default: qwen3.8-27b-m890p
-        type: string
       accuracy_models:
         description: Comma-separated accuracy model catalog keys
         required: false
@@ -46,19 +41,6 @@ jobs:
       pr_mode: false
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
-
-  model-tests:
-    name: PPU model tests
-    if: inputs.target == 'both' || inputs.target == 'model-tests'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-model-tests.yaml
-    with:
-      pr_mode: false
-      build_run_id: ${{ inputs.build_run_id }}
-      wheel_source_sha: ${{ inputs.wheel_source_sha }}
-      models: ${{ inputs.models }}
 
   accuracy-tests:
     name: PPU accuracy tests

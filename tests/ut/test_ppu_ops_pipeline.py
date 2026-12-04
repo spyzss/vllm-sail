@@ -357,7 +357,6 @@ def test_summary_cli_rejects_extra_partial_artifact(
     "filename",
     [
         "ppu-ops-tests.yaml",
-        "_ppu-model-tests.yaml",
         "_ppu-ops-tests.yaml",
     ],
 )
@@ -451,7 +450,6 @@ def test_manual_workflow_does_not_change_pr_gate():
         "runtime-image",
         "build",
         "pin-unit-tests",
-        "model-tests",
         "recipe-sanity",
         "upstream-reuse",
     ]
@@ -466,13 +464,10 @@ def test_manual_workflow_does_not_change_pr_gate():
     assert "if" not in jobs["detect-ops-changes"]
     assert set(workflow.get(True, workflow.get("on", {}))) == {"workflow_dispatch"}
     assert jobs["ops-tests"]["uses"] == "./.github/workflows/_ppu-ops-tests.yaml"
+    assert jobs["ops-build"]["uses"] == "./.github/workflows/_ppu-build.yaml"
     assert (
-        jobs["ops-build"]["container"]["image"]
+        jobs["ops-build"]["with"]["build_image"]
         == "${{ needs.detect-ops-changes.outputs.build_image }}"
-    )
-    assert (
-        jobs["ops-build"]["env"]["VLLM_SAIL_BUILD_IMAGE"]
-        == jobs["ops-build"]["container"]["image"]
     )
 
 
@@ -555,7 +550,6 @@ def test_reusable_workflow_contract():
 @pytest.mark.parametrize(
     "filename,job_id",
     [
-        ("ppu-ops-tests.yaml", "ops-build"),
         ("_ppu-ops-tests.yaml", "ops-tests"),
     ],
 )
@@ -799,7 +793,6 @@ def test_summary_does_not_inherit_container_git_config():
     "filename,job_id",
     [
         ("ppu-ops-tests.yaml", "detect-ops-changes"),
-        ("ppu-ops-tests.yaml", "ops-build"),
         ("ppu-ops-tests.yaml", "select-ops-tests"),
         ("_ppu-ops-tests.yaml", "ops-tests"),
         ("_ppu-ops-tests.yaml", "ops-summary"),

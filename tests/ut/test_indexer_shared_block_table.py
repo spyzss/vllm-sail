@@ -333,6 +333,7 @@ def test_prebuilt_metadata_keeps_request_ids_after_upstream_flattens(modules):
         ((3, 2), [2, 1, 0], False, [0, 0, 1, -4, -5, -6]),
     ],
 )
+@pytest.mark.requires_runtime
 def test_prebuilt_request_ids_follow_query_ownership(
     shape, lengths, flattened, expected
 ):

@@ -3,9 +3,9 @@
 # Run wheel validation in an isolated PPU runtime container.
 set -Eeuo pipefail
 
-mode=${1:?Usage: ppu_runtime_container.sh pin-ut|model-test|model-accuracy|kernel-perf|upstream-reuse|recipe-sanity}
+mode=${1:?Usage: ppu_runtime_container.sh pin-ut|model-accuracy|kernel-perf|upstream-reuse|recipe-sanity}
 case "${mode}" in
-    pin-ut|model-test|model-accuracy|kernel-perf|upstream-reuse|recipe-sanity) ;;
+    pin-ut|model-accuracy|kernel-perf|upstream-reuse|recipe-sanity) ;;
     *) printf 'Unknown runtime mode: %s\n' "${mode}" >&2; exit 2 ;;
 esac
 
@@ -289,39 +289,6 @@ case "${mode}" in
             --env VLLM_USE_RUST_BENCH=0
             --entrypoint bash "${image_id}"
             /source/scripts/ci/ppu_pin_ut.sh
-        )
-        ;;
-    model-test)
-        MODEL_ID=${MODEL_ID:-${MODEL_PATH:-}}
-        : "${MODEL_ID:?MODEL_ID or legacy MODEL_PATH is required for model-test}"
-        : "${HF_HOME:?HF_HOME is required for model-test}"
-        : "${SERVED_NAME:?SERVED_NAME is required for model-test}"
-        : "${TP_SIZE:?TP_SIZE is required for model-test}"
-        hf_home=$(realpath "${HF_HOME}")
-        [[ -d "${hf_home}" ]] || { echo "HF_HOME is not a directory" >&2; exit 2; }
-        [[ "${MODEL_ID}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
-            echo "MODEL_ID must be an owner/name Hugging Face ID" >&2
-            exit 2
-        }
-        model_snapshot=$(resolve_snapshot "${MODEL_ID}")
-        create+=(
-            --shm-size=32g
-            --mount "type=bind,source=${hf_home},target=${hf_home},readonly"
-            --env MODEL_ID="${MODEL_ID}"
-            --env HF_HOME="${hf_home}"
-            --env HF_MODULES_CACHE="${hf_modules_cache}"
-            --env HF_HUB_OFFLINE=1
-            --env TRANSFORMERS_OFFLINE=1
-            --env SERVED_NAME="${SERVED_NAME}"
-            --env TP_SIZE="${TP_SIZE}"
-            --env EXTRA_SERVE_FLAGS="${EXTRA_SERVE_FLAGS:-}"
-            --env VLLM_USE_RUST_FRONTEND=0
-            --env VLLM_USE_RUST_BENCH=0
-        )
-        mount_snapshot_if_external "${model_snapshot}"
-        create+=(
-            --entrypoint bash "${image_id}"
-            /source/scripts/ci/ppu_e2e_smoke.sh
         )
         ;;
     model-accuracy)

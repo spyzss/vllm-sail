@@ -20,7 +20,7 @@ import os
 import subprocess
 import sys
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -163,35 +163,6 @@ def _real_device_capability() -> DeviceCapability | None:
     return _REAL_CAPABILITY
 
 
-_REAL_DEVICE_BYTES: int | None = None
-_REAL_DEVICE_BYTES_PROBED = False
-
-
-def _real_device_total_bytes() -> int | None:
-    """Total memory of device 0 in bytes; ``None`` when it cannot be probed.
-
-    Feeds the checkpoint capacity guard in ``_offline_runner.checkpoint_skip_
-    reason``: a weight shard larger than a whole device cannot load at any
-    ``gpu_memory_utilization``, and saying so up front beats an opaque
-    ``Engine core initialization failed``.  Probed once, lazily, and only when
-    ``HAS_REAL_DEVICE`` is already true -- same discipline as the capability
-    probe above, so a CPU-only host still collects without torch.
-    """
-    global _REAL_DEVICE_BYTES, _REAL_DEVICE_BYTES_PROBED
-    if not _REAL_DEVICE_BYTES_PROBED:
-        _REAL_DEVICE_BYTES_PROBED = True
-        if HAS_REAL_DEVICE:
-            try:
-                import torch
-
-                _REAL_DEVICE_BYTES = int(
-                    torch.cuda.get_device_properties(0).total_memory
-                )
-            except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
-                _REAL_DEVICE_BYTES = None
-    return _REAL_DEVICE_BYTES
-
-
 def _chip_for_capability(capability: DeviceCapability) -> str:
     """Map a real device capability onto the closest known chip profile."""
     for chip, profile in CHIP_PROFILES.items():
@@ -290,67 +261,6 @@ def chip_capability() -> DeviceCapability | None:
     return _real_device_capability()
 
 
-class BackendRegistryContext:
-    """Isolation helper for MoE/Linear/Attention backend-selection tests.
-
-    Intended usage (category-2 tests), combined with ``ppu_sdk_stubs`` and the
-    parameterized ``fake_ppu_platform``::
-
-        def test_select(backend_registry, fake_ppu_platform, ppu_sdk_stubs):
-            backend_registry.set_env("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "1")
-            module = backend_registry.load(
-                "vllm_sail.registry.moe_backends.unquantized"
-            )
-            assert module.select(...) is expected
-
-    ``load`` executes the target module in a fresh private ``sys.modules``
-    entry with ``vllm.platforms.current_platform`` bound to the fake platform,
-    so module-level ``current_platform.is_ppu()`` gates see the selected chip
-    and repeated loads never share cached state. Everything is monkeypatched
-    through the test's own ``MonkeyPatch`` and unwinds automatically.
-
-    The helper itself imports neither torch nor vLLM; ``load`` needs an
-    installed ``vllm`` because vllm_sail registry modules import it. CPU-only
-    callers must ``pytest.importorskip("vllm")`` before calling ``load``.
-    """
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, chip: str) -> None:
-        self.monkeypatch = monkeypatch
-        self.chip = chip
-        self.profile = CHIP_PROFILES[chip]
-
-    def set_env(self, name: str, value: str) -> None:
-        """Set an environment variable for the requesting test only."""
-        self.monkeypatch.setenv(name, value)
-
-    def load(self, module_name: str) -> types.ModuleType:
-        """(Re)import ``module_name`` in isolation with the fake platform."""
-        import vllm.platforms
-
-        self.monkeypatch.setattr(
-            vllm.platforms,
-            "current_platform",
-            FakePPUPlatform(self.chip),
-            raising=False,
-        )
-        # Remove the cached module so import_module re-executes it from
-        # scratch. delitem (not setitem-to-None) is correct: setting the
-        # entry to None tells the import system to *block* the name with a
-        # ModuleNotFoundError, whereas deleting it lets the normal finder
-        # re-discover and re-execute the module. monkeypatch.delitem
-        # restores the original entry (if any) on teardown.
-        self.monkeypatch.delitem(sys.modules, module_name, raising=False)
-        return importlib.import_module(module_name)
-
-
-@pytest.fixture
-def backend_registry(
-    monkeypatch: pytest.MonkeyPatch, fake_ppu_platform: FakePPUPlatform
-) -> Iterator[BackendRegistryContext]:
-    """Yield a backend-selection isolation context bound to the active chip."""
-    yield BackendRegistryContext(monkeypatch, fake_ppu_platform.chip)
-
-
 class GoldenStore:
     """Locates golden model outputs and knows whether to refresh them."""
 
@@ -382,64 +292,6 @@ def golden_store(request: pytest.FixtureRequest) -> GoldenStore:
     """
     root = Path(__file__).parent / "e2e" / "models" / "_golden"
     return GoldenStore(root, request.config.getoption("--update-golden"))
-
-
-@pytest.fixture(scope="session")
-def offline_llm() -> Callable[..., Any]:
-    """Thin factory delegating to ``_offline_runner.build_llm``.
-
-    Resolves the real device capability into a chip profile (TP=8 on ZW-810E,
-    8 on ZW-890P) and hands it to the shared offline runner, which applies the
-    fixed model-E2E parameters. Without a real device the factory skips, and
-    the runner is imported lazily so collection stays CPU-only.
-
-    The resolved weight tree is checked here, once, for every caller: a
-    checkpoint directory that is absent or holds no ``config.json`` skips with
-    ``weights unavailable: <path>``, and one whose per-rank weight shard is
-    larger than a whole device skips with ``weights do not fit: ...`` instead of
-    OOM-ing inside ``initialize_model``.  The paths are recorded constants of the
-    suite rather than test inputs, and a machine that cannot serve the weights --
-    because it does not mount the model NAS or because it has too few
-    accelerators for this model -- has nothing to assert about numerics.
-
-    At most **one** engine is live at a time.  ``gpu_memory_utilization`` is
-    0.90, so a second reservation cannot coexist with the first; every build
-    therefore tears the previous engine down first (see
-    ``_offline_runner.release_llm``).  Callers that want to reuse an engine
-    across tests cache it themselves -- ``test_model_perf.perf_llm_factory``
-    does exactly that, once per model key.
-    """
-    live: list[Any] = []
-
-    def factory(model: str, config: Any = None) -> Any:
-        if not HAS_REAL_DEVICE:
-            pytest.skip("requires a real PPU/CUDA device")
-        capability = _real_device_capability()
-        if capability is None:
-            pytest.skip("cannot detect the capability of the real device")
-        chip = _chip_for_capability(capability)
-        profile = CHIP_PROFILES[chip]
-        from tests.e2e.models._offline_runner import (
-            build_llm,
-            checkpoint_skip_reason,
-            release_llm,
-            tensor_parallel_for_chip,
-        )
-
-        reason = checkpoint_skip_reason(
-            model,
-            tensor_parallel_size=tensor_parallel_for_chip(chip),
-            device_total_bytes=_real_device_total_bytes(),
-        )
-        if reason is not None:
-            pytest.skip(reason)
-        while live:
-            release_llm(live.pop())
-        llm = build_llm(model, profile, config)
-        live.append(llm)
-        return llm
-
-    return factory
 
 
 @pytest.fixture(scope="session")

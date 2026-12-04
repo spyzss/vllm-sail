@@ -14,6 +14,8 @@ import pytest
 
 from vllm_sail.patch.utils import PATCH_REGISTRY, patch
 
+pytestmark = pytest.mark.requires_runtime
+
 np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 

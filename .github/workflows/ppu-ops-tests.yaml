@@ -12,11 +12,6 @@ on:
         description: Digest-pinned operator runtime image (required; value is not stored in the repository)
         required: true
         type: string
-      ops_test_scope:
-        description: Initial manual runs always use full; auto remains disabled until qualification
-        default: full
-        type: choice
-        options: [auto, full]
       vllm_ref:
         description: vLLM ref (blank uses .github/vllm-main-verified.commit)
         required: false
@@ -85,54 +80,15 @@ jobs:
 
   ops-build:
     needs: detect-ops-changes
-    runs-on: 8-ppu-m890p
-    timeout-minutes: 180
-    container:
-      image: ${{ needs.detect-ops-changes.outputs.build_image }}
-    env:
-      GIT_CONFIG_NOSYSTEM: "1"
-      VLLM_SAIL_BUILD_IMAGE: ${{ needs.detect-ops-changes.outputs.build_image }}
-      VLLM_REF: ${{ needs.detect-ops-changes.outputs.expected_vllm_commit }}
-      PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch }}
-      ARTIFACT_DIR: ${{ github.workspace }}/artifacts
-    steps:
-      - name: Prepare isolated job-local Git configuration
-        id: git-config
-        shell: bash
-        run: |
-          # Checkout writes safe.directory; retain this config through post-job cleanup.
-          config="$(mktemp "${RUNNER_TEMP}/git-config.XXXXXX")"
-          printf 'GIT_CONFIG_GLOBAL=%s\n' "$config" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Build qualification wheels for this run
-        shell: bash
-        run: |
-          verified="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
-          if [ -n "${VLLM_REF:-}" ] && [ "${VLLM_REF}" != "${verified}" ]; then
-            export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${VLLM_REF}"
-          fi
-          bash scripts/ci/build_ppu_wheels.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ppu-wheels-${{ github.run_id }}
-          path: artifacts/wheels/
-          if-no-files-found: error
-          retention-days: 14
-          overwrite: true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ppu-build-diagnostics-${{ github.run_id }}
-          overwrite: true
-          path: |
-            artifacts/logs/**
-            artifacts/build-manifest.txt
-          if-no-files-found: error
-          retention-days: 14
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-build.yaml
+    with:
+      pr_head_sha: ${{ github.sha }}
+      build_image: ${{ needs.detect-ops-changes.outputs.build_image }}
+      vllm_ref: ${{ needs.detect-ops-changes.outputs.expected_vllm_commit }}
+      pytorch_sail_arch: ${{ inputs.pytorch_sail_arch }}
 
   select-ops-tests:
     needs: [detect-ops-changes, ops-build]

@@ -53,10 +53,9 @@ def test_runtime_wrapper_mounts_inputs_read_only_and_artifacts_writable():
     assert "--env BASELINE_ROOT=/source/tests/e2e/perf/baselines" in text
     assert "--env BASELINE_OUTPUT_ROOT=/artifacts/baselines" in text
     assert "/source/scripts/ci/ppu_pin_ut.sh" in text
-    assert "/source/scripts/ci/ppu_e2e_smoke.sh" in text
 
 
-@pytest.mark.parametrize("branch", ["upstream-reuse", "model-test", "model-accuracy"])
+@pytest.mark.parametrize("branch", ["upstream-reuse", "model-accuracy"])
 def test_runtime_wrapper_keeps_dynamic_module_cache_writable(branch):
     text = SCRIPT.read_text()
     assert "hf_modules_cache=/tmp/hf-modules" in text

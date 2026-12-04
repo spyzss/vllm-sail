@@ -164,12 +164,15 @@ def discover_catalog(config, repo):
         require(isinstance(item, dict), "Test configuration must be an object")
         listed[safe_path(item.get("test"))] = item
     discovered = set()
+    excluded_prefixes = ("tests/e2e/perf/", "tests/e2e/models/")
     for path in sorted((repo / "tests/e2e").rglob("test_*.py")):
         require(
             path.resolve().is_relative_to(repo) and path.is_file(),
             "Test path escapes the repository",
         )
         relative = path.relative_to(repo).as_posix()
+        if relative.startswith(excluded_prefixes):
+            continue
         devices = 1
         declarations = []
         for node in ast.parse(path.read_text(encoding="utf-8")).body:

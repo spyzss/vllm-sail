@@ -348,15 +348,6 @@ def test_gate3_anti_false_green_wheel_mismatch_fails_closed(
     assert "PPU PIN UT UNVERIFIED" in (pin_res.stdout + pin_res.stderr)
     assert "PPU PIN UT SKIP" not in (pin_res.stdout + pin_res.stderr)
 
-    smoke_res = subprocess.run(
-        ["bash", str(REPO_ROOT / "scripts/ci/ppu_e2e_smoke.sh")],
-        env=base_env,
-        capture_output=True,
-        text=True,
-    )
-    assert smoke_res.returncode != 0
-    assert "PPU E2E SMOKE UNVERIFIED" in (smoke_res.stdout + smoke_res.stderr)
-
 
 def test_gate3_pin_ut_all_skipped_junit_fails_closed(tmp_path):
     """Verify the JUnit zero-executed-tests guard in ppu_pin_ut.sh exits non-zero."""

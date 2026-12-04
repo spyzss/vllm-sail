@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.requires_runtime
+
 
 def test_moe_warmup_reads_converted_scales(monkeypatch):
     torch = pytest.importorskip("torch")

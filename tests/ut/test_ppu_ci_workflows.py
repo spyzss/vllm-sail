@@ -81,13 +81,8 @@ def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
 
 def test_ppu_jobs_use_hosted_build_and_self_hosted_runtime_runners():
     assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "ubuntu-24.04"
-    assert (
-        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"]
-        == "ubuntu-latest"
-    )
     for filename, job_id in (
         ("_ppu-pin-ut.yaml", "pin-unit-tests"),
-        ("_ppu-model-tests.yaml", "e2e"),
         ("_ppu-ops-tests.yaml", "ops-tests"),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"),
     ):
@@ -246,13 +241,11 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "ppu-build-and-test.yaml",
         "_ppu-build.yaml",
         "_ppu-pin-ut.yaml",
-        "_ppu-model-tests.yaml",
         "_ppu-kernel-perf.yaml",
         "_ppu-upstream-reuse.yaml",
         "ppu-ops-tests.yaml",
         "ppu-debug.yaml",
-        "kernel-perf-label.yaml",
-        "perf-regression.yaml",
+        "kernel-perf.yaml",
     ],
 )
 def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name):
@@ -260,24 +253,19 @@ def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name
     assert config["cache-mode"] == "none"
     assert config["permissions"] == {"contents": "read", "actions": "read"}
     for job_name, job in config["jobs"].items():
-        if job_name == "build" and name in {
-            "ppu-build-and-test.yaml",
-            "perf-regression.yaml",
-        }:
+        if job_name == "build" and name == "ppu-build-and-test.yaml":
             # Only the hosted container initializer receives the two named secrets.
             assert job["uses"] == "./.github/workflows/_ppu-build.yaml"
-            secret_names = (
-                ("ci_registry_username", "ci_registry_token")
-                if name == "ppu-build-and-test.yaml"
-                else ("RELEASE_USERNAME", "RELEASE_TOKEN")
-            )
-            assert job["secrets"] == dict(
-                zip(
-                    ("ci_registry_username", "ci_registry_token"),
-                    ("${{ secrets." + secret + " }}" for secret in secret_names),
-                    strict=True,
-                )
-            )
+            assert job["secrets"] == {
+                "ci_registry_username": "${{ secrets.ci_registry_username }}",
+                "ci_registry_token": "${{ secrets.ci_registry_token }}",
+            }
+        elif job_name == "build" and name == "kernel-perf.yaml":
+            assert job["uses"] == "./.github/workflows/_ppu-build.yaml"
+            assert job["secrets"] == {
+                "ci_registry_username": "${{ github.event_name != 'pull_request' && secrets.RELEASE_USERNAME || '' }}",
+                "ci_registry_token": "${{ github.event_name != 'pull_request' && secrets.RELEASE_TOKEN || '' }}",
+            }
         else:
             assert "secrets" not in job
         assert all(value != "write" for value in job.get("permissions", {}).values())
@@ -290,7 +278,6 @@ def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name
     [
         ("_ppu-build.yaml", ["build"]),
         ("_ppu-pin-ut.yaml", ["pin-unit-tests"]),
-        ("_ppu-model-tests.yaml", ["prepare", "e2e"]),
         ("_ppu-kernel-perf.yaml", ["kernel-perf"]),
         ("_ppu-upstream-reuse.yaml", ["upstream-reuse"]),
     ],
@@ -340,8 +327,6 @@ def test_every_pr_checkout_verifies_the_requested_sha_before_execution(name, job
     [
         ("_ppu-build.yaml", "build"),
         ("_ppu-pin-ut.yaml", "pin-unit-tests"),
-        ("_ppu-model-tests.yaml", "prepare"),
-        ("_ppu-model-tests.yaml", "e2e"),
         ("_ppu-kernel-perf.yaml", "kernel-perf"),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"),
     ],
@@ -427,7 +412,6 @@ def test_pr_pipeline_structure():
         "runtime-image",
         "build",
         "pin-unit-tests",
-        "model-tests",
         "recipe-sanity",
         "upstream-reuse",
         "gate",
@@ -440,7 +424,6 @@ def test_pr_pipeline_structure():
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {
         "upstream_reuse": "${{ steps.reuse.outputs.supported }}",
-        "recipe_sanity": "${{ steps.recipe.outputs.supported }}",
         "recipe_matrix": "${{ steps.recipe_matrix.outputs.recipe_matrix }}",
         "recipe_allow_empty": "${{ steps.recipe_matrix.outputs.allow_empty }}",
         "ready_epoch": "${{ steps.ready.outputs.ready_epoch }}",
@@ -467,16 +450,12 @@ def test_pr_pipeline_structure():
         "runtime-image",
         "build",
         "pin-unit-tests",
-        "model-tests",
         "recipe-sanity",
         "upstream-reuse",
     ]
     assert "always()" in jobs["gate"]["if"]
     assert "ci-preview" in jobs["gate"]["if"]
-    assert (
-        jobs["gate"]["runs-on"]
-        == "${{ inputs.skip_ppu && 'ubuntu-latest' || '8-ppu-m890p' }}"
-    )
+    assert jobs["gate"]["runs-on"] == "ubuntu-slim"
     gate = jobs["gate"]["steps"][0]
     assert gate["env"] == {
         "JOB_RESULTS": "${{ toJSON(needs) }}",
@@ -490,7 +469,6 @@ def test_pr_pipeline_structure():
     assert "smoke" not in gate["run"]
     for job_id, name, target in (
         ("pin-unit-tests", "PPU pin UT", "_ppu-pin-ut.yaml"),
-        ("model-tests", "PPU model tests", "_ppu-model-tests.yaml"),
         ("recipe-sanity", "PPU recipe fast sanity", "_ppu-recipe-fast-sanity.yaml"),
         ("upstream-reuse", "PPU upstream reuse", "_ppu-upstream-reuse.yaml"),
     ):
@@ -515,7 +493,7 @@ def test_pr_pipeline_structure():
                 }
             )
         assert job["with"] == expected_with
-    # kernel-perf is no longer in the gate; it lives in kernel-perf-label.yaml
+    # kernel-perf is no longer in the gate; it lives in kernel-perf.yaml
     assert "kernel-perf" not in jobs
 
 
@@ -533,14 +511,13 @@ def test_docs_only_call_uses_hosted_gate_without_ppu_jobs():
         "runtime-image",
         "build",
         "pin-unit-tests",
-        "model-tests",
         "recipe-sanity",
         "upstream-reuse",
     ):
         assert not expression(jobs[job_id]["if"], context)
     assert expression(jobs["gate"]["if"], context)
     gate = jobs["gate"]["steps"][0]["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+        "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
     )
     result = subprocess.run(
         ["bash", "-e", "-c", gate],
@@ -553,7 +530,6 @@ def test_docs_only_call_uses_hosted_gate_without_ppu_jobs():
                         "runtime-image",
                         "build",
                         "pin-unit-tests",
-                        "model-tests",
                         "recipe-sanity",
                         "upstream-reuse",
                     )
@@ -584,7 +560,7 @@ def test_skip_device_tests_guards_the_device_lanes():
     }
     # Building wheels for a lane that tests elsewhere must not also allocate
     # the pin-UT and Fast Sanity hosts.
-    for job_id in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
+    for job_id in ("pin-unit-tests", "recipe-sanity", "upstream-reuse"):
         assert not expression(jobs[job_id]["if"], context)
     assert expression(jobs["build"]["if"], context)
     assert expression(jobs["gate"]["if"], context)
@@ -594,7 +570,7 @@ def test_skip_device_tests_guards_the_device_lanes():
 def test_gate_honours_skip_device_tests(skip_device_tests, returncode):
     step = workflow("ppu-build-and-test.yaml")["jobs"]["gate"]["steps"][0]
     script = step["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+        "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
     )
     env = {
         **os.environ,
@@ -603,7 +579,6 @@ def test_gate_honours_skip_device_tests(skip_device_tests, returncode):
                 "runtime-image": {"result": "success"},
                 "build": {"result": "success"},
                 "pin-unit-tests": {"result": "skipped"},
-                "model-tests": {"result": "skipped"},
                 "recipe-sanity": {"result": "skipped"},
                 "upstream-reuse": {"result": "skipped"},
             }
@@ -636,12 +611,6 @@ def test_ops_manual_entry_structure():
             "description": "Digest-pinned operator runtime image (required; value is not stored in the repository)",
             "required": True,
             "type": "string",
-        },
-        "ops_test_scope": {
-            "description": "Initial manual runs always use full; auto remains disabled until qualification",
-            "default": "full",
-            "type": "choice",
-            "options": ["auto", "full"],
         },
         "vllm_ref": {
             "description": "vLLM ref (blank uses .github/vllm-main-verified.commit)",
@@ -688,7 +657,6 @@ def test_debug_structure():
         "build_run_id",
         "wheel_source_sha",
         "target",
-        "models",
         "accuracy_models",
     }
     assert inputs["build_run_id"]["type"] == "string"
@@ -699,13 +667,10 @@ def test_debug_structure():
     assert inputs["target"]["options"] == [
         "both",
         "pin-ut",
-        "model-tests",
         "accuracy-tests",
         "kernel-perf",
     ]
     assert inputs["target"]["default"] == "both"
-    assert inputs["models"]["type"] == "string"
-    assert inputs["models"]["default"] == "qwen3.8-27b-m890p"
     assert inputs["accuracy_models"]["type"] == "string"
     assert inputs["accuracy_models"]["default"] == "deepseek-v4-mxfp4"
     assert "concurrency" not in config
@@ -715,11 +680,6 @@ def test_debug_structure():
             "inputs.target == 'both' || inputs.target == 'pin-ut'",
             "_ppu-pin-ut.yaml",
             {},
-        ),
-        "model-tests": (
-            "inputs.target == 'both' || inputs.target == 'model-tests'",
-            "_ppu-model-tests.yaml",
-            {"models": "${{ inputs.models }}"},
         ),
         "accuracy-tests": (
             "inputs.target == 'accuracy-tests'",
@@ -891,8 +851,8 @@ def test_pr_pipeline_is_the_only_ppu_pull_request_route():
         triggers = workflow(path.name)[True]
         if path.name == "ppu-build-and-test.yaml":
             assert set(triggers) == {"workflow_call", "pull_request"}
-        elif path.name == "kernel-perf-label.yaml":
-            assert set(triggers) == {"pull_request"}
+        elif path.name == "kernel-perf.yaml":
+            assert set(triggers) == {"pull_request", "workflow_dispatch", "schedule"}
         elif path.name.startswith(("_ppu-", "ppu-")):
             assert "pull_request" not in triggers, path.name
 
@@ -1068,7 +1028,6 @@ def test_removing_ci_preview_cancels_active_preview_without_starting_jobs():
     [
         ("build", "_ppu-build.yaml", ["build"]),
         ("pin-unit-tests", "_ppu-pin-ut.yaml", ["pin-unit-tests"]),
-        ("model-tests", "_ppu-model-tests.yaml", ["prepare", "e2e"]),
         ("recipe-sanity", "_ppu-recipe-fast-sanity.yaml", ["prepare", "sanity"]),
         ("upstream-reuse", "_ppu-upstream-reuse.yaml", ["upstream-reuse"]),
     ],
@@ -1133,10 +1092,9 @@ def test_preview_jobs_skip_without_an_active_ci_preview_label(labels, draft):
 @pytest.mark.parametrize(
     "target,expected",
     [
-        ("both", (True, True, True)),
-        ("pin-ut", (True, False, False)),
-        ("model-tests", (False, True, False)),
-        ("kernel-perf", (False, False, True)),
+        ("both", (True, True)),
+        ("pin-ut", (True, False)),
+        ("kernel-perf", (False, True)),
     ],
 )
 def test_debug_targets_select_requested_consumers(target, expected):
@@ -1145,7 +1103,7 @@ def test_debug_targets_select_requested_consumers(target, expected):
     assert (
         tuple(
             bool(expression(jobs[job_id]["if"], context))
-            for job_id in ("pin-unit-tests", "model-tests", "kernel-perf")
+            for job_id in ("pin-unit-tests", "kernel-perf")
         )
         == expected
     )
@@ -1153,30 +1111,23 @@ def test_debug_targets_select_requested_consumers(target, expected):
 
 def test_pr_wheel_verification_runs_inside_the_runtime_container():
     source = "${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}"
-    for workflow_name, job_id in (
-        ("_ppu-pin-ut.yaml", "pin-unit-tests"),
-        ("_ppu-model-tests.yaml", "e2e"),
-    ):
-        job = workflow(workflow_name)["jobs"][job_id]
-        assert not any(
-            "ppu_wheel_manifest.py" in step.get("run", "") for step in job["steps"]
-        )
-        runtime = next(
-            step
-            for step in job["steps"]
-            if "ppu_runtime_container.sh" in step.get("run", "")
-        )
-        assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
-        assert runtime["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == source
+    job = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]
+    assert not any(
+        "ppu_wheel_manifest.py" in step.get("run", "") for step in job["steps"]
+    )
+    runtime = next(
+        step
+        for step in job["steps"]
+        if "ppu_runtime_container.sh" in step.get("run", "")
+    )
+    assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
+    assert runtime["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == source
 
     pin_script = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
-    model_script = (ROOT / "scripts/ci/ppu_e2e_smoke.sh").read_text()
-    for script in (pin_script, model_script):
-        assert '--vllm-commit "${EXPECTED_VLLM_COMMIT}"' in script
-        assert '--sail-commit "${EXPECTED_SAIL_COMMIT}"' in script
+    assert '--vllm-commit "${EXPECTED_VLLM_COMMIT}"' in pin_script
+    assert '--sail-commit "${EXPECTED_SAIL_COMMIT}"' in pin_script
     assert "PPU PIN UT SKIP" not in pin_script
     assert "PPU PIN UT UNVERIFIED" in pin_script
-    assert "PPU E2E SMOKE UNVERIFIED" in model_script
 
     # perf_regression.sh also verifies commits when the env vars are set
     perf_script = (ROOT / "scripts/ci/perf_regression.sh").read_text()
@@ -1187,19 +1138,17 @@ def test_pr_wheel_verification_runs_inside_the_runtime_container():
 
 
 def test_retry_reuses_build_artifacts_but_keeps_pin_diagnostics_per_attempt():
-    for name, job_id in (
-        ("_ppu-build.yaml", "build"),
-        ("ppu-ops-tests.yaml", "ops-build"),
-    ):
-        uploads = {
-            step["with"]["name"]: step["with"]
-            for step in workflow(name)["jobs"][job_id]["steps"]
-            if step.get("uses") == "actions/upload-artifact@v4"
-        }
-        assert uploads["ppu-wheels-${{ github.run_id }}"]["overwrite"] is True
-        assert (
-            uploads["ppu-build-diagnostics-${{ github.run_id }}"]["overwrite"] is True
-        )
+    assert (
+        workflow("ppu-ops-tests.yaml")["jobs"]["ops-build"]["uses"]
+        == "./.github/workflows/_ppu-build.yaml"
+    )
+    uploads = {
+        step["with"]["name"]: step["with"]
+        for step in workflow("_ppu-build.yaml")["jobs"]["build"]["steps"]
+        if step.get("uses") == "actions/upload-artifact@v4"
+    }
+    assert uploads["ppu-wheels-${{ github.run_id }}"]["overwrite"] is True
+    assert uploads["ppu-build-diagnostics-${{ github.run_id }}"]["overwrite"] is True
     pin = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]
     upload = next(
         step
@@ -1216,7 +1165,7 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
     config = workflow("ut.yaml")
     assert config["name"] == "CPU unit tests"
     assert set(config[True]) == {"workflow_call", "push", "workflow_dispatch"}
-    assert config[True]["push"]["branches"] == ["main", "master"]
+    assert config[True]["push"]["branches"] == ["main"]
     assert set(config[True]["workflow_call"]["inputs"]) == {
         "pr_head_sha",
         "pr_number",
@@ -1260,9 +1209,10 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
 
 def test_ops_partial_retry_downloads_diagnostics_from_successful_previous_attempt():
     build = workflow("ppu-ops-tests.yaml")["jobs"]
+    assert build["ops-build"]["uses"] == "./.github/workflows/_ppu-build.yaml"
     producer = next(
         step["with"]["name"]
-        for step in build["ops-build"]["steps"]
+        for step in workflow("_ppu-build.yaml")["jobs"]["build"]["steps"]
         if step.get("uses") == "actions/upload-artifact@v4"
         and step["with"]["name"].startswith("ppu-build-diagnostics-")
     )
@@ -1288,9 +1238,7 @@ def test_ops_partial_retry_downloads_diagnostics_from_successful_previous_attemp
         assert downloaded == uploaded
 
 
-@pytest.mark.parametrize(
-    "name", ["ppu-build-and-test.yaml", "_ppu-pin-ut.yaml", "_ppu-model-tests.yaml"]
-)
+@pytest.mark.parametrize("name", ["ppu-build-and-test.yaml", "_ppu-pin-ut.yaml"])
 def test_wheel_source_is_optional_internal_input_only(name):
     triggers = workflow(name)[True]
     source = triggers["workflow_call"]["inputs"].get("wheel_source_sha")
@@ -1357,49 +1305,6 @@ def expression(value, context):
     )
 
 
-@pytest.mark.parametrize(
-    "pr_mode,event",
-    [
-        (True, "workflow_dispatch"),
-        (False, "workflow_dispatch"),
-    ],
-)
-def test_e2e_concurrency_isolates_reuse_consumers_only_in_pr_mode(pr_mode, event):
-    concurrency = workflow("_ppu-model-tests.yaml")["concurrency"]
-    assert concurrency["cancel-in-progress"] is False
-    assert "queue" not in concurrency
-    refs = ("refs/heads/main", "refs/heads/release")
-    groups_by_ref = []
-    for ref in refs:
-        groups_by_attempt = []
-        for attempt in (1, 2):
-            groups = {}
-            for run_id in ("901", "902", "903"):
-                context = {
-                    "inputs.pr_mode": pr_mode,
-                    "inputs.build_run_id": "555",
-                    "github.ref": ref,
-                    "github.event_name": event,
-                    "github.run_id": run_id,
-                    "github.run_attempt": attempt,
-                }
-                groups[run_id] = re.sub(
-                    r"\$\{\{.*?\}\}",
-                    lambda match, context=context: str(expression(match[0], context)),
-                    concurrency["group"],
-                )
-            # One running and two pending consumers must not share a PR-mode key.
-            assert len(set(groups.values())) == (3 if pr_mode else 1)
-            assert groups == {
-                run_id: f"e2e-ppu-{ref}-{run_id if pr_mode else '555'}"
-                for run_id in groups
-            }
-            groups_by_attempt.append(groups)
-        assert groups_by_attempt[0] == groups_by_attempt[1]
-        groups_by_ref.append(set(groups_by_attempt[0].values()))
-    assert groups_by_ref[0].isdisjoint(groups_by_ref[1])
-
-
 @pytest.fixture(scope="module")
 def build_jobs():
     return workflow("ppu-build-and-test.yaml")["jobs"]
@@ -1458,7 +1363,6 @@ def test_gate_executes_fail_closed_truth_table(
             )
     results = {
         "runtime-image": {"result": "success"},
-        "model-tests": {"result": "skipped"},
     }
     results.update(
         zip(
@@ -1473,7 +1377,7 @@ def test_gate_executes_fail_closed_truth_table(
         )
     )
     monkeypatch.setenv("JOB_RESULTS", json.dumps(results))
-    script = step["run"].removeprefix("python - <<'PYTHON'\n").removesuffix("PYTHON\n")
+    script = step["run"].removeprefix("python3 - <<'PYTHON'\n").removesuffix("PYTHON\n")
     try:
         exec(compile(script, "ppu-ci-gate", "exec"), {})
         passed = True
@@ -1509,121 +1413,6 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
     )
     assert result.returncode == 0, result.stderr
     assert output.read_text() == f"supported={str(present).lower()}\n"
-
-
-@pytest.mark.parametrize(
-    "missing",
-    [
-        None,
-        "scripts/ci/ppu_e2e_recipe_sanity.sh",
-        "scripts/ci/ppu_recipe.py",
-        "scripts/ci/ppu_recipe_runner.py",
-        "scripts/ci/ppu_recipe_retention.py",
-        "scripts/ci/ppu_e2e_select.py",
-        "tests/ppu/recipes",
-        "tests/ppu/policy/models",
-        "selector dispatch",
-        "runtime dispatch",
-    ],
-)
-def test_recipe_capability_probes_candidate_checkout(build_jobs, tmp_path, missing):
-    step = next(
-        step
-        for step in build_jobs["runtime-image"]["steps"]
-        if step.get("id") == "recipe"
-    )
-    assert step["env"] == {"SOURCE_DIR": "${{ steps.workspace.outputs.source }}"}
-    for directory in ("scripts/ci", "tests/ppu/recipes", "tests/ppu/policy/models"):
-        if directory != missing:
-            (tmp_path / directory).mkdir(parents=True)
-    for script in (
-        "ppu_e2e_recipe_sanity.sh",
-        "ppu_recipe.py",
-        "ppu_recipe_runner.py",
-        "ppu_recipe_retention.py",
-        "ppu_e2e_select.py",
-        "ppu_runtime_container.sh",
-    ):
-        relative = Path("scripts/ci") / script
-        if str(relative) == missing:
-            continue
-        candidate = (ROOT / relative).read_text()
-        if script == "ppu_e2e_select.py" and missing == "selector dispatch":
-            candidate = '# A future version may support "--recipes"\n'
-        if script == "ppu_runtime_container.sh" and missing == "runtime dispatch":
-            candidate = "# An older runtime with no recipe-sanity mode.\n"
-        (tmp_path / relative).write_text(candidate)
-
-    output = tmp_path / "github-output"
-    result = subprocess.run(
-        ["bash", "-e", "-c", step["run"]],
-        env={**os.environ, "SOURCE_DIR": str(tmp_path), "GITHUB_OUTPUT": str(output)},
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    supported = str(missing is None).lower()
-    assert output.read_text() == f"supported={supported}\n"
-    context = {
-        "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
-        "github.event_name": "workflow_dispatch",
-        "inputs.existing_build_run_id": "",
-        "inputs.wheel_source_sha": "",
-        "needs.runtime-image.result": "success",
-        "needs.runtime-image.outputs.recipe_sanity": supported,
-        "needs.build.result": "success",
-    }
-    assert bool(expression(build_jobs["recipe-sanity"]["if"], context)) == (
-        missing is None
-    )
-    assert bool(expression(build_jobs["model-tests"]["if"], context)) == (
-        missing is not None
-    )
-
-
-@pytest.mark.parametrize(
-    "outputs,outcome,legacy_outcome,expected_error",
-    [
-        ({"recipe_sanity": "false"}, "skipped", "success", None),
-        ({"recipe_sanity": "false"}, "skipped", "skipped", "model-tests"),
-        ({"recipe_sanity": "false"}, "skipped", "failure", "model-tests"),
-        ({"recipe_sanity": "false"}, "failure", "success", "recipe-sanity"),
-        ({"recipe_sanity": "true"}, "success", "skipped", None),
-        ({"recipe_sanity": "true"}, "skipped", "skipped", "recipe-sanity"),
-        ({"recipe_sanity": "true"}, "failure", "skipped", "recipe-sanity"),
-        ({"recipe_sanity": ""}, "skipped", "skipped", "recipe-sanity"),
-        ({}, "skipped", "skipped", "recipe-sanity"),
-    ],
-)
-def test_recipe_gate_accepts_skip_only_for_unsupported_source(
-    build_jobs, outputs, outcome, legacy_outcome, expected_error
-):
-    script = build_jobs["gate"]["steps"][0]["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
-    )
-    results = {key: {"result": "success"} for key in build_jobs["gate"]["needs"]}
-    results["runtime-image"]["outputs"] = outputs
-    results["recipe-sanity"]["result"] = outcome
-    results["model-tests"]["result"] = legacy_outcome
-    result = subprocess.run(
-        ["bash", "-e", "-c", script],
-        env={
-            **os.environ,
-            "JOB_RESULTS": json.dumps(results),
-            "SKIP_PPU": "false",
-            "SKIP_DEVICE_TESTS": "false",
-            "RECIPE_PUBLIC_ENABLED": "true",
-            "EXISTING_BUILD_RUN_ID": "",
-            "WHEEL_SOURCE_SHA": "",
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert (result.returncode == 0) == (expected_error is None), result.stderr
-    if expected_error is None and outcome == "skipped":
-        assert "source does not support Recipe Fast Sanity" in result.stdout
-    if expected_error:
-        assert f"{expected_error} did not succeed" in result.stderr
 
 
 @pytest.mark.parametrize("supported", ["true", "false", None])
@@ -2629,48 +2418,25 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     # Workflow-level concurrency.group cannot reference env.* in GitHub Actions.
     assert "env." not in group_expr
     assert concurrency["queue"] == "max"
-    for ref, version in (
-        ("refs/heads/main", "main"),
-        ("refs/heads/releases/v0.34.0", "v0.34.0"),
-    ):
-        for event in ("workflow_dispatch", "schedule"):
-            context = {
-                "github.event_name": event,
-                "github.ref": ref,
-                "github.run_id": 42,
-                "github.run_attempt": "1",
-                "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "",
-            }
-            assert expression(group_expr, context) == f"accuracy-nightly-{version}"
-            assert expression(wf["env"]["NIGHTLY_VERSION"], context) == version
-            dispatch = jobs["dispatch-release"]
-            assert bool(expression(dispatch["if"], context)) is (
-                event == "schedule" and version == "main"
-            )
-            context["vars.PPU_NIGHTLY_SCHEDULE_DISABLED"] = "true"
-            if event == "schedule":
-                assert (
-                    expression(group_expr, context)
-                    == "accuracy-nightly-disabled-schedule-42"
-                )
-            else:
-                assert expression(group_expr, context) == f"accuracy-nightly-{version}"
-            assert not expression(dispatch["if"], context)
-    for workflow_ref, target, version in (
-        ("refs/heads/main", "releases/v0.34.0", "v0.34.0"),
-        ("refs/heads/main", "refs/heads/releases/v0.34.0", "v0.34.0"),
-        ("refs/heads/releases/v0.34.0", "main", "main"),
-        ("refs/heads/releases/v0.34.0", "refs/heads/main", "main"),
-        ("refs/heads/releases/v0.34.0", "v0.34.0", "v0.34.0"),
-    ):
-        override_ctx = {
-            "github.event_name": "workflow_dispatch",
-            "github.ref": workflow_ref,
-            "inputs.target_ref": target,
+    assert "dispatch-release" not in jobs
+    assert wf["env"]["NIGHTLY_VERSION"] == "main"
+    for event in ("workflow_dispatch", "schedule"):
+        context = {
+            "github.event_name": event,
+            "github.ref": "refs/heads/main",
+            "github.run_id": 42,
+            "github.run_attempt": "1",
             "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "",
         }
-        assert expression(wf["env"]["NIGHTLY_VERSION"], override_ctx) == version
-        assert expression(group_expr, override_ctx) == f"accuracy-nightly-{version}"
+        assert expression(group_expr, context) == "accuracy-nightly-main"
+        context["vars.PPU_NIGHTLY_SCHEDULE_DISABLED"] = "true"
+        if event == "schedule":
+            assert (
+                expression(group_expr, context)
+                == "accuracy-nightly-disabled-schedule-42"
+            )
+        else:
+            assert expression(group_expr, context) == "accuracy-nightly-main"
     dev_ctx = {
         "github.event_name": "workflow_dispatch",
         "github.ref_type": "branch",
@@ -2702,17 +2468,9 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     }
     assert expression(group_expr, tag_ctx) == "accuracy-nightly-main"
     assert (
-        expression(group_expr, {**tag_ctx, "inputs.target_ref": "releases/v0.34.0"})
-        == "accuracy-nightly-v0.34.0"
+        expression(group_expr, {**dev_ctx, "inputs.target_ref": "main"})
+        == "accuracy-nightly-main"
     )
-    for target, expected_group in (
-        ("releases/v0.34.0", "accuracy-nightly-v0.34.0"),
-        ("main", "accuracy-nightly-main"),
-    ):
-        dev_override_ctx = {**dev_ctx, "inputs.target_ref": target}
-        assert expression(group_expr, dev_override_ctx) == expected_group
-    assert dispatch["permissions"] == {"actions": "write"}
-    assert "--ref releases/v0.34.0" in dispatch["steps"][0]["run"]
     for consumer in ("build", "accuracy", "recipe-model-sanity"):
         assert (
             jobs[consumer]["with"]["runtime_version"]
@@ -3350,15 +3108,9 @@ def test_nightly_public_summary_drops_missing_and_unsafe_metrics(
 
 def test_runtime_workflows_use_the_checked_in_docker_wrapper():
     pin = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]
-    model = workflow("_ppu-model-tests.yaml")["jobs"]["e2e"]
     pin_step = next(
         step
         for step in pin["steps"]
-        if "ppu_runtime_container.sh" in step.get("run", "")
-    )
-    model_step = next(
-        step
-        for step in model["steps"]
         if "ppu_runtime_container.sh" in step.get("run", "")
     )
     assert (
@@ -3368,25 +3120,8 @@ def test_runtime_workflows_use_the_checked_in_docker_wrapper():
     assert pin_step["env"]["PPU_CI_DEVICE_COUNT"] == "1"
     assert "PPU_RUNTIME_IMAGE" not in pin_step["env"]
     assert pin_step["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
-    assert (
-        model_step["run"]
-        == 'bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" model-test'
-    )
-    assert model_step["env"]["PPU_CI_DEVICE_COUNT"] == "${{ matrix.model.ppu_count }}"
-    # Smoke cases keep their parallelism inside one process, so the tensor
-    # parallel size is the card count they asked for.
-    assert model_step["env"]["TP_SIZE"] == "${{ matrix.model.ppu_count }}"
-    assert model_step["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
     assert pin_step["env"]["PPU_CI_SOURCE_DIR"] == "${{ steps.runtime.outputs.source }}"
-    assert (
-        model_step["env"]["PPU_CI_SOURCE_DIR"] == "${{ steps.runtime.outputs.source }}"
-    )
-    assert model_step["env"]["MODEL_ID"] == "${{ matrix.model.model_id }}"
-    assert "MODEL_PATH" not in model_step["env"]
     assert "ppu-scheduler-action" not in (WORKFLOWS / "_ppu-pin-ut.yaml").read_text()
-    assert (
-        "ppu-scheduler-action" not in (WORKFLOWS / "_ppu-model-tests.yaml").read_text()
-    )
     kperf = workflow("_ppu-kernel-perf.yaml")["jobs"]["kernel-perf"]
     kperf_step = next(
         step
@@ -3767,121 +3502,96 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         assert identity["810e"] == "skipped: runner unavailable"
 
 
-# --- kernel-perf label workflow ------------------------------------------------
+# --- unified kernel-perf workflow ----------------------------------------------
 
 
-def test_kernel_perf_label_workflow_triggers_only_on_correct_label():
-    config = workflow("kernel-perf-label.yaml")
-    assert config["name"] == "Kernel Perf Gate"
-    assert set(config[True]) == {"pull_request"}
+def test_kernel_perf_workflow_triggers_guard_concurrency_and_schedule():
+    config = workflow("kernel-perf.yaml")
+    assert config["name"] == "Kernel Perf"
+    assert set(config[True]) == {"pull_request", "workflow_dispatch", "schedule"}
     pr = config[True]["pull_request"]
     assert set(pr["types"]) == {"labeled", "synchronize", "reopened"}
     assert pr["branches"] == ["main"]
+    assert config[True]["schedule"] == [{"cron": "0 20 * * 1"}]
+    dispatch_inputs = (config[True]["workflow_dispatch"] or {}).get("inputs") or {}
+    assert "update_baseline" not in dispatch_inputs
 
-    # Top-level permissions include actions:read for artifact access
     assert config["permissions"] == {"contents": "read", "actions": "read"}
     assert config["cache-mode"] == "none"
+    assert config["concurrency"]["cancel-in-progress"] is True
+    group_expr = config["concurrency"]["group"]
 
-    # The build job carries the label / draft / action guard
     assert set(config["jobs"]) == {"build", "kernel-perf"}
     build = config["jobs"]["build"]
     guard = build["if"]
-
-    # Build calls the reusable _ppu-build.yaml with the PR head SHA
     assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
     assert build["with"] == {
-        "pr_head_sha": "${{ github.event.pull_request.head.sha }}",
+        "pr_head_sha": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}",
     }
 
-    # kernel-perf calls _ppu-kernel-perf.yaml with run_id (same workflow)
     kp = config["jobs"]["kernel-perf"]
     assert kp["needs"] == "build"
     assert kp["uses"] == "./.github/workflows/_ppu-kernel-perf.yaml"
+    assert set(kp) == {"name", "needs", "uses", "permissions", "with"}
     assert kp["with"] == {
-        "pr_mode": True,
-        "pr_head_sha": "${{ github.event.pull_request.head.sha }}",
+        "pr_mode": "${{ github.event_name == 'pull_request' }}",
+        "pr_head_sha": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}",
         "build_run_id": "${{ github.run_id }}",
-        "wheel_source_sha": "${{ github.event.pull_request.head.sha }}",
+        "wheel_source_sha": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}",
     }
 
-    # labeled event for a *different* label must NOT trigger
+    # labeled event for a *different* label must NOT trigger and must NOT cancel an active run
     ctx_other_label = {
+        "github.event_name": "pull_request",
+        "github.run_id": 777,
+        "github.event.pull_request.number": 123,
         "github.event.pull_request.draft": False,
         "github.event.pull_request.labels.*.name": ["kernel-perf", "ready"],
         "github.event.action": "labeled",
         "github.event.label.name": "ready",
     }
     assert not expression(guard, ctx_other_label)
+    assert expression(group_expr, ctx_other_label) == "kernel-perf-skip-777"
 
-    # labeled event for kernel-perf label triggers
+    # labeled event for kernel-perf label triggers and uses the PR concurrency group
     ctx_kp_label = {
-        "github.event.pull_request.draft": False,
+        **ctx_other_label,
         "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "labeled",
         "github.event.label.name": "kernel-perf",
     }
     assert expression(guard, ctx_kp_label)
+    assert expression(group_expr, ctx_kp_label) == "kernel-perf-pr-123"
 
-    # synchronize with label present triggers
-    ctx_sync = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "synchronize",
-        "github.event.label.name": None,
-    }
-    assert expression(guard, ctx_sync)
+    # synchronize / reopened with label present triggers
+    for action in ("synchronize", "reopened"):
+        ctx = {
+            **ctx_kp_label,
+            "github.event.action": action,
+            "github.event.label.name": None,
+        }
+        assert expression(guard, ctx)
+        assert expression(group_expr, ctx) == "kernel-perf-pr-123"
 
-    # reopened with label present triggers
-    ctx_reopen = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "reopened",
-        "github.event.label.name": None,
-    }
-    assert expression(guard, ctx_reopen)
+    # draft PRs and unlabeled PRs do NOT trigger
+    assert not expression(
+        guard, {**ctx_kp_label, "github.event.pull_request.draft": True}
+    )
+    assert not expression(
+        guard,
+        {
+            **ctx_kp_label,
+            "github.event.action": "synchronize",
+            "github.event.pull_request.labels.*.name": [],
+        },
+    )
 
-    # draft PRs do NOT trigger
-    ctx_draft = {
-        "github.event.pull_request.draft": True,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "labeled",
-        "github.event.label.name": "kernel-perf",
-    }
-    assert not expression(guard, ctx_draft)
+    # schedule & workflow_dispatch always trigger and share ref-scoped concurrency
+    for event in ("schedule", "workflow_dispatch"):
+        ctx = {"github.event_name": event, "github.ref": "refs/heads/main"}
+        assert expression(guard, ctx)
+        assert expression(group_expr, ctx) == "kernel-perf-refs/heads/main"
 
-    # synchronize without label does NOT trigger
-    ctx_no_label = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": [],
-        "github.event.action": "synchronize",
-        "github.event.label.name": None,
-    }
-    assert not expression(guard, ctx_no_label)
-
-
-def test_kernel_perf_label_is_independent_of_ci_gate():
-    """kernel-perf-label.yaml is not referenced by ppu-build-and-test gate."""
-    gate = workflow("ppu-build-and-test.yaml")
-    assert "kernel-perf" not in gate["jobs"]
-    gate_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text()
-    assert "kernel-perf-label" not in gate_text
-    assert "_ppu-kernel-perf.yaml" not in gate_text
-
-
-# --- perf-regression schedule --------------------------------------------------
-
-
-def test_perf_regression_is_weekly_and_has_no_update_baseline():
-    config = workflow("perf-regression.yaml")
-    assert config[True]["schedule"] == [{"cron": "0 20 * * 1"}]
-    assert "workflow_dispatch" in config[True]
-    dispatch_inputs = (config[True]["workflow_dispatch"] or {}).get("inputs") or {}
-    assert "update_baseline" not in dispatch_inputs
-    assert config["concurrency"] == {
-        "group": "perf-regression-${{ github.ref }}",
-        "cancel-in-progress": True,
-    }
-    perf_text = (WORKFLOWS / "perf-regression.yaml").read_text()
+    perf_text = (WORKFLOWS / "kernel-perf.yaml").read_text()
     assert "UPDATE_BASELINE" not in perf_text
     assert "update-baseline" not in perf_text.lower().replace("update_baseline", "")
     for legacy_token in (
@@ -3889,13 +3599,15 @@ def test_perf_regression_is_weekly_and_has_no_update_baseline():
         "ppu-scheduler-action",
     ):
         assert legacy_token not in perf_text, legacy_token
-    assert set(config["jobs"]["perf"]) == {
-        "name",
-        "needs",
-        "uses",
-        "permissions",
-        "with",
-    }
+
+
+def test_kernel_perf_label_is_independent_of_ci_gate():
+    """kernel-perf.yaml is not referenced by ppu-build-and-test gate."""
+    gate = workflow("ppu-build-and-test.yaml")
+    assert "kernel-perf" not in gate["jobs"]
+    gate_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text()
+    assert "kernel-perf" not in gate_text
+    assert "_ppu-kernel-perf.yaml" not in gate_text
 
 
 def test_perf_regression_script_has_no_update_baseline():
@@ -4101,7 +3813,6 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     base_ctx = {
         "inputs.skip_device_tests": False,
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "",
-        "steps.recipe.outputs.supported": "true",
     }
     assert bool(expression(step["if"], base_ctx)) is True
     assert (
@@ -4112,14 +3823,6 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         bool(
             expression(
                 step["if"], {**base_ctx, "vars.PPU_RECIPE_PUBLIC_ENABLED": "false"}
-            )
-        )
-        is False
-    )
-    assert (
-        bool(
-            expression(
-                step["if"], {**base_ctx, "steps.recipe.outputs.supported": "false"}
             )
         )
         is False
@@ -4269,11 +3972,8 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
                 assert int(kv["queue_s"]) > 0
 
 
-def test_ppu_gate_avoids_hosted_runner_queue_except_when_skip_ppu_is_set(build_jobs):
-    gate_runs_on = build_jobs["gate"]["runs-on"]
-    assert expression(gate_runs_on, {"inputs.skip_ppu": False}) == "8-ppu-m890p"
-    assert expression(gate_runs_on, {}) == "8-ppu-m890p"
-    assert expression(gate_runs_on, {"inputs.skip_ppu": True}) == "ubuntu-latest"
+def test_ppu_gate_runs_on_lightweight_hosted_runner(build_jobs):
+    assert build_jobs["gate"]["runs-on"] == "ubuntu-slim"
 
 
 def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
@@ -4468,7 +4168,6 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
             ("source_rel", "trusted_rel"),
         ),
         ("_ppu-kernel-perf.yaml", "kernel-perf"): ("runtime", ("source_rel",)),
-        ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel",)),
         ("_ppu-pin-ut.yaml", "pin-unit-tests"): (
             "runtime",
             ("source_rel", "upstream_rel"),

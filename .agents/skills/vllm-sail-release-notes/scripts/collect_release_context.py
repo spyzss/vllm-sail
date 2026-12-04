@@ -27,8 +27,6 @@ WATCHED_FILES = (
     "docs/user_guide/configuration.md",
     "docs/getting_started/installation.md",
     "tests/ppu/README.md",
-    "scripts/ci/ppu_sanity_810e.json",
-    "scripts/ci/ppu_sanity_890.json",
     "scripts/ci/ppu_e2e_models.json",
 )
 
