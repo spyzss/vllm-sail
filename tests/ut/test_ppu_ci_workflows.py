@@ -1301,7 +1301,7 @@ def expression(value, context):
     """Evaluate only the Boolean/context subset used by these workflow guards."""
     value = value.removeprefix("${{").removesuffix("}}").strip()
     value = re.sub(
-        r"\b(?:inputs|github|needs|steps|vars)(?:\.[\w*-]+)+",
+        r"\b(?:inputs|github|matrix|needs|steps|vars)(?:\.[\w*-]+)+",
         lambda match: repr(context.get(match[0])),
         value,
     )
@@ -4376,6 +4376,38 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         )
         assert res_bad.returncode != 0
         assert not bad_out.exists()
+
+
+@pytest.mark.parametrize(
+    "hardware,tier,model_key,expected",
+    [
+        ("zhenwu_810e", "model_sanity", "minimax-m3-810e", (185, 25, 150)),
+        ("zhenwu_810e", "model_sanity", "minimax-m3.1-flash-810e", (185, 25, 150)),
+        ("zhenwu_810e", "model_sanity", "qwen3.8-27b-810e", (120, 25, 85)),
+        ("zhenwu_m890", "model_sanity", "minimax-m3", (120, 25, 85)),
+        ("zhenwu_810e", "fast_sanity", "minimax-m3-810e", (60, 15, 35)),
+        ("zhenwu_810e", "fast_sanity", "minimax-m3.1-flash-810e", (60, 15, 35)),
+        ("zhenwu_m890", "fast_sanity", "minimax-m3", (60, 15, 35)),
+    ],
+)
+def test_recipe_timeouts_cover_full_weight_810e_minimax(
+    hardware, tier, model_key, expected
+):
+    sanity = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]
+    cluster_run = next(s for s in sanity["steps"] if s.get("id") == "recipe")["with"]
+    context = {
+        "inputs.hardware": hardware,
+        "inputs.tier": tier,
+        "matrix.model.key": model_key,
+    }
+    bounds = (
+        sanity["timeout-minutes"],
+        cluster_run["timeout_minutes"],
+        cluster_run["execution_timeout_minutes"],
+    )
+    assert tuple(expression(bound, context) for bound in bounds) == expected
+    job_timeout, queue_timeout, execution_timeout = expected
+    assert job_timeout >= queue_timeout + execution_timeout + 10
 
 
 def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(

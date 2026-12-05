@@ -128,7 +128,11 @@ jobs:
       (needs.prepare.result == 'skipped' && (inputs.recipe_matrix || '') != '')) &&
       (inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}') != '{"include":[]}' }}
     runs-on: sail-cluster
-    timeout-minutes: ${{ inputs.tier == 'model_sanity' && 120 || 60 }}
+    # The full-weight 810E MiniMax evaluations need time for GSM8K and micro-E2E.
+    timeout-minutes: >-
+      ${{ inputs.tier == 'model_sanity' &&
+      (inputs.hardware == 'zhenwu_810e' &&
+      (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 185 || 120) || 60 }}
     container:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
@@ -400,7 +404,10 @@ jobs:
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: ${{ inputs.tier == 'model_sanity' && 25 || 15 }}
-          execution_timeout_minutes: ${{ inputs.tier == 'model_sanity' && 85 || 35 }}
+          execution_timeout_minutes: >-
+            ${{ inputs.tier == 'model_sanity' &&
+            (inputs.hardware == 'zhenwu_810e' &&
+            (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 150 || 85) || 35 }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
