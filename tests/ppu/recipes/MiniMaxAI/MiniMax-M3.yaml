@@ -106,6 +106,9 @@ variants:
       - "16"
       - --kv-cache-dtype
       - auto
+      # Fit the context to the KV cache remaining after the BF16 weights load.
+      - --max-model-len
+      - auto
     extra_env: {}
   w8a8_int8:
     precision: w8a8_int8
