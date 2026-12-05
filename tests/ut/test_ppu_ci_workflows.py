@@ -1887,6 +1887,7 @@ def test_accuracy_nightly_routes_selected_models(
                     "github.ref": "refs/heads/main",
                     "github.event_name": event,
                     "inputs.models": models,
+                    "inputs.notify": True,
                     "needs.select.result": "failure",
                     "needs.select.outputs.full_run": "true",
                 },
@@ -1916,12 +1917,31 @@ def test_accuracy_nightly_routes_selected_models(
     context.update(
         {
             "inputs.models": models,
+            "inputs.notify": True,
             "needs.select.outputs.full_run": values.get("full_run", ""),
         }
     )
     full_selection = legacy_cases is None or recipe_slugs == ""
     assert values["full_run"] == str(full_selection).lower()
     assert bool(expression(jobs["notify-summary"]["if"], context)) == full_selection
+    if event == "workflow_dispatch" and full_selection:
+        assert (
+            bool(
+                expression(
+                    jobs["notify-summary"]["if"], {**context, "inputs.notify": False}
+                )
+            )
+            is False
+        )
+        assert (
+            bool(
+                expression(
+                    jobs["notify-summary"]["if"],
+                    {k: v for k, v in context.items() if k != "inputs.notify"},
+                )
+            )
+            is False
+        )
     assert expression(jobs["accuracy"]["if"], context) == (legacy_cases != [])
     assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
         models.strip() == "light_perf:deepseek-v4.1-flash"
@@ -2058,19 +2078,30 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
         "github.ref": "refs/heads/main",
         "github.event_name": event,
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
+        "inputs.notify": True,
         "needs.select.result": selection,
     }
     assert bool(expression(notify["if"], context)) == expected
 
 
 @pytest.mark.parametrize(
-    ("repository", "ref", "event", "disabled", "selection", "full_run", "expected"),
+    (
+        "repository",
+        "ref",
+        "event",
+        "disabled",
+        "notify_input",
+        "selection",
+        "full_run",
+        "expected",
+    ),
     [
         (
             "vllm-project/vllm-sail",
             "refs/heads/main",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             True,
@@ -2080,6 +2111,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases/v0.34.0",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             True,
@@ -2089,6 +2121,47 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases/v0.35.0",
             "workflow_dispatch",
             "false",
+            True,
+            "success",
+            "true",
+            True,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "workflow_dispatch",
+            "false",
+            False,
+            "success",
+            "true",
+            False,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/releases/v0.34.0",
+            "workflow_dispatch",
+            "false",
+            False,
+            "success",
+            "true",
+            False,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/releases/v0.35.0",
+            "workflow_dispatch",
+            "false",
+            False,
+            "success",
+            "true",
+            False,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "schedule",
+            "false",
+            False,
             "success",
             "true",
             True,
@@ -2098,6 +2171,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/ci/deepseek-v41-forward-perf",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2107,6 +2181,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/feat/test",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2116,6 +2191,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases-preview",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2125,6 +2201,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/main",
             "schedule",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2134,6 +2211,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/main",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2143,6 +2221,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/tags/v1.0.0",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2152,6 +2231,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases/v0.34.0",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2159,7 +2239,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
     ],
 )
 def test_accuracy_nightly_notification_requires_official_repo_and_branch(
-    repository, ref, event, disabled, selection, full_run, expected
+    repository, ref, event, disabled, notify_input, selection, full_run, expected
 ):
     notify = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]
     context = {
@@ -2167,6 +2247,7 @@ def test_accuracy_nightly_notification_requires_official_repo_and_branch(
         "github.ref": ref,
         "github.event_name": event,
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
+        "inputs.notify": notify_input,
         "needs.select.result": selection,
         "needs.select.outputs.full_run": full_run,
     }
@@ -2312,6 +2393,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "image_tag",
         "image_digest",
         "skip_wheel_build",
+        "notify",
     }
     for name, spec in inputs.items():
         default = str(spec.get("default", ""))
@@ -2443,6 +2525,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "github.event_name": "workflow_dispatch",
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
         "inputs.skip_wheel_build": True,
+        "inputs.notify": True,
         "needs.select.result": "success",
         "needs.build.result": "skipped",
         "needs.resolve-image.result": "success",
@@ -2456,6 +2539,12 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
     assert expression(jobs["recipe-model-sanity"]["if"], prebuilt_ctx) is True
 
     assert expression(jobs["notify-summary"]["if"], prebuilt_ctx) is True
+    assert (
+        expression(
+            jobs["notify-summary"]["if"], {**prebuilt_ctx, "inputs.notify": False}
+        )
+        is False
+    )
 
     # Verify GitHub Actions truthiness for skip_wheel_build ternary expressions
     # across caller and leaf workflows ('' is falsy, so `true && '' || x` would break).
@@ -2683,6 +2772,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
             assert expression(group_expr, context) == f"accuracy-nightly-{version}"
             assert expression(wf["env"]["NIGHTLY_VERSION"], context) == version
             dispatch = jobs["dispatch-release"]
+            assert "-f notify=true" in dispatch["steps"][0]["run"]
             assert bool(expression(dispatch["if"], context)) is (
                 event == "schedule" and version == "main"
             )
