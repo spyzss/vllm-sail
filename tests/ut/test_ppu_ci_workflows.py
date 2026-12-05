@@ -4418,12 +4418,18 @@ def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
     sanity = fast["sanity"]
     parallel = sanity["strategy"]["max-parallel"]
     for pr_mode in (True, False):
-        assert (
-            expression(
-                parallel, {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
+        for tier, limit in (("fast_sanity", 3), ("model_sanity", 2)):
+            assert (
+                expression(
+                    parallel,
+                    {
+                        "inputs.hardware": "zhenwu_810e",
+                        "inputs.pr_mode": pr_mode,
+                        "inputs.tier": tier,
+                    },
+                )
+                == limit
             )
-            == 2
-        )
     assert (
         expression(parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True})
         == 4
