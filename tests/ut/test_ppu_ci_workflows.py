@@ -3356,8 +3356,36 @@ def test_failed_recipe_retains_logs_without_summary(
             "    self.scheduler_metadata_buffer.copy_(schedule_metadata)\n"
             f"RuntimeError: {error}\n"
         )
-    for name, content in logs.items():
-        (private_dir / name).write_text(content)
+    if tier == "fast_sanity":
+        collect = next(step for step in steps if step.get("id") == "collect")
+        log_dir = tmp_path / "k8s-logs"
+        job_dir = log_dir / "job-1"
+        job_dir.mkdir(parents=True)
+        (job_dir / "submit.log").write_text(logs["launcher.log"])
+        collect_env = {
+            **os.environ,
+            "LOG_DIR": str(log_dir),
+            "JOB_NAME": job_dir.name,
+            "ART_NONCE": "a" * 32,
+            "PPU_CI_ARTIFACT_DIR": str(private_dir),
+            "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
+        }
+        cmd = ["bash", "-e", "-c", collect["run"]]
+        success_without_monitor = subprocess.run(
+            cmd, env={**collect_env, "WORKER_OUTCOME": "success"}, capture_output=True
+        )
+        assert success_without_monitor.returncode != 0
+        assert b"Missing worker monitor.log" in success_without_monitor.stderr
+        collected = subprocess.run(
+            cmd,
+            env={**collect_env, "WORKER_OUTCOME": "failure"},
+            capture_output=True,
+            check=True,
+        )
+        assert b"synthetic-private-" not in collected.stdout + collected.stderr
+    else:
+        for name, content in logs.items():
+            (private_dir / name).write_text(content)
     outputs = tmp_path / "retention-output"
     summary = tmp_path / "job-summary.md"
     env = {
@@ -4348,15 +4376,22 @@ def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
     sanity = fast["sanity"]
     parallel = sanity["strategy"]["max-parallel"]
     for pr_mode in (True, False):
-        assert expression(
-            parallel, {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
-        ) == 2
-    assert expression(
-        parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True}
-    ) == 4
-    assert expression(
-        parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": False}
-    ) == 6
+        assert (
+            expression(
+                parallel, {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
+            )
+            == 2
+        )
+    assert (
+        expression(parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True})
+        == 4
+    )
+    assert (
+        expression(
+            parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": False}
+        )
+        == 6
+    )
     assert (
         sanity["strategy"]["matrix"]["model"]
         == "${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{\"include\":[]}').include }}"
