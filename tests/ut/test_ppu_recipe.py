@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6218,6 +6219,35 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("reasoning_field", ["reasoning", "reasoning_content"])
+def test_chat_probe_accepts_reasoning_only_completion(monkeypatch, reasoning_field):
+    payload = {
+        "choices": [
+            {
+                "message": {"content": None, reasoning_field: "6 * 7 is 42."},
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"completion_tokens": 128},
+    }
+    monkeypatch.setattr(
+        ppu_recipe_runner,
+        "urlopen",
+        lambda *_args, **_kwargs: BytesIO(json.dumps(payload).encode()),
+    )
+    probe = {"prompt": "Compute 6 * 7.", "expected_substring": "42"}
+    result = ppu_recipe_runner._send_chat_probe(
+        port=9985, served_name="qwen3.5", probe=probe
+    )
+    assert result["status"] == "pass"
+
+    probe["expected_substring"] = "41"
+    with pytest.raises(RuntimeError, match="missing expected substring"):
+        ppu_recipe_runner._send_chat_probe(
+            port=9985, served_name="qwen3.5", probe=probe
+        )
 
 
 def test_multivariant_isolation_guard_and_allow_shared_fields() -> None:

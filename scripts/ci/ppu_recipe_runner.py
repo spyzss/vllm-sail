@@ -232,7 +232,7 @@ def _send_chat_probe(
     choice = raw["choices"][0]
     message = choice.get("message", {})
     content = message.get("content") or ""
-    reasoning = message.get("reasoning_content") or ""
+    reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
     combined = f"{content}\n{reasoning}".strip()
     completion_tokens = int((raw.get("usage") or {}).get("completion_tokens") or 0)
     expected = probe.get("expected_substring")
