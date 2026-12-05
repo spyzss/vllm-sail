@@ -475,12 +475,13 @@ jobs:
               job_log_dir = matches[0] if len(matches) == 1 else None
 
           monitor_log = job_log_dir / "monitor.log" if job_log_dir is not None else None
-          if monitor_log is None or not monitor_log.exists():
-              if WORKER_OUTCOME == "success":
-                  raise SystemExit("Missing worker monitor.log for successful worker")
-              raise SystemExit(0)
-          if monitor_log.is_symlink() or not monitor_log.is_file():
+          if monitor_log is not None and monitor_log.is_symlink():
               raise SystemExit("monitor.log must be a regular non-symlink file")
+          has_monitor = monitor_log is not None and monitor_log.exists()
+          if has_monitor and not monitor_log.is_file():
+              raise SystemExit("monitor.log must be a regular non-symlink file")
+          if not has_monitor and WORKER_OUTCOME == "success":
+              raise SystemExit("Missing worker monitor.log for successful worker")
 
           begin_re = re.compile(
               r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
@@ -494,10 +495,12 @@ jobs:
           err_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_ERROR ([0-9a-f]{32}) (.+)$")
           ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 
-          raw_lines = [
-              ln.rstrip("\r")
-              for ln in monitor_log.read_text(encoding="utf-8", errors="replace").split("\n")
-          ]
+          raw_lines = []
+          if has_monitor:
+              raw_lines = [
+                  ln.rstrip("\r")
+                  for ln in monitor_log.read_text(encoding="utf-8", errors="replace").split("\n")
+              ]
           if raw_lines and raw_lines[-1] == "":
               raw_lines.pop()
 
@@ -694,23 +697,27 @@ jobs:
               for rel_path, data in extracted.items():
                   _safe_write_bytes(stage_path / rel_path, data)
 
-              runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
-              _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
+              if has_monitor:
+                  runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
+                  _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
 
               launcher_chunks = []
-              candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log")) + [
-                  job_log_dir / name
-                  for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
-              ]
+              candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log"))
+              if job_log_dir is not None:
+                  candidates.extend(
+                      job_log_dir / name
+                      for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
+                  )
               for path in candidates:
                   if path.exists():
                       if path.is_symlink() or not path.is_file():
                           raise SystemExit(f"Refusing non-regular phase log: {path.name}")
                       launcher_chunks.append(path.read_bytes())
-              _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
+              if launcher_chunks or has_monitor:
+                  _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
 
-              pod_status_path = job_log_dir / "pod-status.json"
-              if pod_status_path.exists() and not pod_status_path.is_symlink() and pod_status_path.is_file():
+              pod_status_path = job_log_dir / "pod-status.json" if job_log_dir is not None else None
+              if pod_status_path is not None and not pod_status_path.is_symlink() and pod_status_path.is_file():
                   try:
                       pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
                   except Exception:
