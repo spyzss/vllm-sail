@@ -4353,7 +4353,7 @@ def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
         ) == 2
     assert expression(
         parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True}
-    ) == 4
+    ) == 5
     assert expression(
         parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": False}
     ) == 6
