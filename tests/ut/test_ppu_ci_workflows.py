@@ -4278,12 +4278,8 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
 
     output = tmp_path / "github-output"
     rows = [
-        {"key": "deepseek-v4-flash", "hardware": "zhenwu_m890", "ppu_count": 8},
-        {"key": "glm-5.3", "hardware": "zhenwu_m890", "ppu_count": 4},
-        {"key": "deepseek-v4-pro", "hardware": "zhenwu_m890", "ppu_count": 8},
-        {"key": "deepseek-v4-flash-810e", "hardware": "zhenwu_810e", "ppu_count": 8},
-        {"key": "minimax-m3.1-flash", "hardware": "zhenwu_m890", "ppu_count": 8},
-        {"key": "step-5-preview", "hardware": "zhenwu_m890", "ppu_count": 8},
+        {"key": "glm-5.3", "hardware": "zhenwu_m890"},
+        {"key": "deepseek-v4-flash-810e", "hardware": "zhenwu_810e"},
     ]
     valid = (
         "recipe_matrix=" + json.dumps({"include": rows}, separators=(",", ":")) + "\n"
@@ -4306,15 +4302,10 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     assert assignments["recipe_matrix"] == valid.strip().split("=", 1)[1]
     assert assignments["allow_empty"] == "false"
     lanes = json.loads(assignments["recipe_lanes"])["include"]
-    assert [lane["hardware"] for lane in lanes] == ["zhenwu_m890", "zhenwu_810e"]
-    assert json.loads(lanes[0]["models"])["include"] == [
-        rows[2],
-        rows[1],
-        rows[4],
-        rows[5],
-        rows[0],
+    assert [lane["hardware"] for lane in lanes] == [row["hardware"] for row in rows]
+    assert [json.loads(lane["models"])["include"] for lane in lanes] == [
+        [row] for row in rows
     ]
-    assert json.loads(lanes[1]["models"])["include"] == [rows[3]]
     argv = json.loads(args_file.read_text())
     assert argv[:7] == [
         "--recipes",
@@ -4357,22 +4348,15 @@ def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
     sanity = fast["sanity"]
     parallel = sanity["strategy"]["max-parallel"]
     for pr_mode in (True, False):
-        assert (
-            expression(
-                parallel, {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
-            )
-            == 2
-        )
-    assert (
-        expression(parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True})
-        == 4
-    )
-    assert (
-        expression(
-            parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": False}
-        )
-        == 6
-    )
+        assert expression(
+            parallel, {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
+        ) == 2
+    assert expression(
+        parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True}
+    ) == 4
+    assert expression(
+        parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": False}
+    ) == 6
     assert (
         sanity["strategy"]["matrix"]["model"]
         == "${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{\"include\":[]}').include }}"

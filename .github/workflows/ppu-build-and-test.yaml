@@ -266,19 +266,6 @@ jobs:
           by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
           for row in rows:
               by_hardware[row["hardware"]].append(row)
-
-          # Put long whole-node probes in the first wave while keeping the same
-          # mix of device counts for the 890P scheduler.
-          long_probes = {"deepseek-v4-pro", "minimax-m3.1-flash", "step-5-preview"}
-          m890_models = by_hardware["zhenwu_m890"]
-          whole_node_slots = [i for i, row in enumerate(m890_models) if row.get("ppu_count") == 8]
-          whole_node_models = sorted(
-              (m890_models[i] for i in whole_node_slots),
-              key=lambda row: row["key"] not in long_probes,
-          )
-          for i, row in zip(whole_node_slots, whole_node_models):
-              m890_models[i] = row
-
           lanes = [
               {"hardware": hardware, "models": json.dumps({"include": models}, separators=(",", ":"))}
               for hardware, models in by_hardware.items()
