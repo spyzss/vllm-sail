@@ -4347,8 +4347,16 @@ def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
     prepare = fast["prepare"]
     sanity = fast["sanity"]
     parallel = sanity["strategy"]["max-parallel"]
-    assert expression(parallel, {"inputs.hardware": "zhenwu_810e"}) == 2
-    assert expression(parallel, {"inputs.hardware": "zhenwu_m890"}) == 6
+    for pr_mode in (True, False):
+        assert expression(
+            parallel, {"inputs.hardware": "zhenwu_810e", "inputs.pr_mode": pr_mode}
+        ) == 2
+    assert expression(
+        parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": True}
+    ) == 4
+    assert expression(
+        parallel, {"inputs.hardware": "zhenwu_m890", "inputs.pr_mode": False}
+    ) == 6
     assert (
         sanity["strategy"]["matrix"]["model"]
         == "${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{\"include\":[]}').include }}"
