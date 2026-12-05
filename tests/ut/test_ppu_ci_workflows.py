@@ -1950,8 +1950,13 @@ def test_accuracy_nightly_routes_selected_models(
         expected_810e = [
             "deepseek-v4-flash-810e",
             "deepseek-v4.1-flash-810e",
+            "kimi-k2.6-810e",
             "minimax-m3-810e",
+            "minimax-m3.1-flash-810e",
+            "qwen3.5-397b-a17b-810e",
             "qwen3.8-27b-810e",
+            "qwen3.8-flash-next-810e",
+            "step-5-preview-810e",
         ]
     elif models == "recipe:deepseek-v4-flash-810e":
         expected_810e = ["deepseek-v4-flash-810e"]
@@ -4892,6 +4897,77 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         "--pr-default",
     ]
 
+    # A preview covers the tested merge's changes, excluding changes on its base.
+    def git(*args):
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=src_dir,
+            check=True,
+            capture_output=True,
+        )
+
+    old_policy = "tests/ppu/policy/models/old-810e.yaml"
+    new_policy = "tests/ppu/policy/models/new-810e.yaml"
+    (src_dir / old_policy).parent.mkdir(parents=True)
+    (src_dir / old_policy).write_text("fixture: true\n", encoding="utf-8")
+    git("init", "-b", "main")
+    git("add", old_policy)
+    git("commit", "-m", "base")
+    git("switch", "-c", "preview")
+    git("mv", old_policy, new_policy)
+    git("commit", "-m", "rename PR policy")
+    git("switch", "main")
+    (src_dir / "base-only.txt").write_text("upstream change\n", encoding="utf-8")
+    git("add", "base-only.txt")
+    git("commit", "-m", "move base forward")
+    git("merge", "--no-ff", "--no-edit", "preview")
+
+    preview_step = next(
+        s
+        for s in build_jobs["runtime-image"]["steps"]
+        if s.get("id") == "preview_files"
+    )
+    preview_output = tmp_path / "preview-files"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", preview_step["run"]],
+        env={
+            **os.environ,
+            "SOURCE_DIR": str(src_dir),
+            "GITHUB_OUTPUT": str(preview_output),
+        },
+        check=True,
+    )
+    preview_outputs = dict(
+        line.split("=", 1) for line in preview_output.read_text().splitlines()
+    )
+
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
+            "GITHUB_OUTPUT": str(tmp_path / "out-preview"),
+            "RUN_ALL_TESTS": "false",
+            "CHANGED_FILES_JSON": preview_outputs["changed_files"],
+        },
+        check=True,
+    )
+    preview_args = json.loads(args_file.read_text())
+    assert "--changed-files-file" in preview_args
+    assert "--pr-default" not in preview_args
+    assert mounted_file.read_text().splitlines() == [new_policy, old_policy]
+
     # 1. RUN_ALL_TESTS=true passes --include-all without changed files.
     out_all = tmp_path / "out-all"
     res_all = subprocess.run(
@@ -5192,12 +5268,21 @@ def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
         for s in build_jobs["runtime-image"]["steps"]
         if s.get("id") == "recipe_matrix"
     )
+    preview_files_step = next(
+        s
+        for s in build_jobs["runtime-image"]["steps"]
+        if s.get("id") == "preview_files"
+    )
     fast_publish_step = next(
         s
         for s in workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
         if s.get("id") == "publish"
     )
     heredoc_targets = [
+        (
+            "ppu-build-and-test.yaml::runtime-image::preview_files",
+            preview_files_step["run"],
+        ),
         (
             "ppu-build-and-test.yaml::runtime-image::recipe_matrix",
             recipe_matrix_step["run"],

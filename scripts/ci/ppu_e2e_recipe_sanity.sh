@@ -319,7 +319,7 @@ if [[ "${TIER}" == "light_perf" && "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" =
 else
     assets_map="$(mktemp "${TMPDIR:-/tmp}/ppu-recipe-assets.XXXXXX")"
     trap 'rm -f -- "${assets_map}"' EXIT
-    python - "${MODEL_ID}" "${TIER}" "${CI_SCRIPT_DIR}/ppu_sanity_810e.json" "${assets_map}" <<'PYTHON'
+    python - "${MODEL_ID}" "${TIER}" "${CI_SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" "${assets_map}" <<'PYTHON'
 import json
 import os
 import sys
@@ -338,16 +338,25 @@ except LocalEntryNotFoundError:
     ):
         raise
     catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
-    matches = [entry for entry in catalog if entry.get("recipe_model_id") == model_id]
-    if len(matches) != 1:
+    entry = catalog.get(model_id)
+    if entry is None:
         raise
-    entry = matches[0]
     root = (Path(os.environ["HF_HOME"]).parent / "checkpoints").resolve()
-    checkpoint = (root / entry["checkpoint"]).resolve()
-    if root not in checkpoint.parents or not (checkpoint / "config.json").is_file():
-        raise SystemExit(f"Configured offline checkpoint is unavailable for {model_id}") from None
+    if "path" in entry:
+        candidates = [root / entry["path"]]
+    else:
+        namespace = root / "LLM" / model_id.split("/", 1)[0]
+        candidates = namespace.glob(f"*/{entry['checkpoint_name']}")
+    checkpoints = {candidate.resolve() for candidate in candidates}
+    checkpoints = {
+        path for path in checkpoints
+        if root in path.parents and (path / "config.json").is_file()
+    }
+    if len(checkpoints) != 1:
+        raise SystemExit(f"Expected one offline checkpoint for {model_id}") from None
+    (checkpoint,) = checkpoints
     Path(output_path).write_text(
-        json.dumps({entry["recipe_asset"]: str(checkpoint)}), encoding="utf-8"
+        json.dumps({entry["asset"]: str(checkpoint)}), encoding="utf-8"
     )
 PYTHON
 fi

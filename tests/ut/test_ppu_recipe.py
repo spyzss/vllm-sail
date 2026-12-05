@@ -1628,6 +1628,77 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
 
 
 @pytest.mark.parametrize(
+    ("hardware", "tier", "candidates", "cache_hit", "success"),
+    [
+        ("zhenwu_810e", "fast_sanity", ("canonical",), False, True),
+        ("zhenwu_810e", "model_sanity", ("canonical",), False, True),
+        ("zhenwu_810e", "model_sanity", ("canonical", "alias"), False, True),
+        ("zhenwu_810e", "model_sanity", ("canonical", "duplicate"), False, False),
+        ("zhenwu_810e", "model_sanity", ("outside",), False, False),
+        ("zhenwu_810e", "model_sanity", (), False, False),
+        ("zhenwu_810e", "model_sanity", ("canonical",), True, True),
+        ("zhenwu_m890", "fast_sanity", ("canonical",), False, False),
+        ("zhenwu_810e", "light_perf", ("canonical",), False, False),
+    ],
+)
+def test_810e_offline_checkpoint_fallback(
+    tmp_path, hardware, tier, candidates, cache_hit, success
+):
+    catalog = CI_DIR / "ppu_recipe_810e_checkpoints.json"
+    model = "Qwen/Qwen3.8-Flash-Next"
+    entry = json.loads(catalog.read_text())[model]
+    cache = tmp_path / "hf_cache"
+    namespace = tmp_path / "checkpoints" / "LLM" / "Qwen"
+    canonical = namespace / "canonical" / entry["checkpoint_name"]
+    for source in candidates:
+        target = namespace / source / entry["checkpoint_name"]
+        target.parent.mkdir(parents=True)
+        if source == "alias":
+            target.symlink_to(canonical, target_is_directory=True)
+        elif source == "outside":
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            (outside / "config.json").write_text("{}")
+            target.symlink_to(outside, target_is_directory=True)
+        else:
+            target.mkdir()
+            (target / "config.json").write_text("{}")
+    stub = tmp_path / "huggingface_hub"
+    stub.mkdir()
+    (stub / "errors.py").write_text("class LocalEntryNotFoundError(Exception): pass\n")
+    (stub / "__init__.py").write_text(
+        "from .errors import LocalEntryNotFoundError\n"
+        "def snapshot_download(repo_id, local_files_only):\n"
+        + (
+            "    return 'cached'\n"
+            if cache_hit
+            else "    raise LocalEntryNotFoundError()\n"
+        )
+    )
+    script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text()
+    cache_phase = script.split("record_phase model_cache_check", 1)[1]
+    python = cache_phase.split("<<'PYTHON'\n", 1)[1].split("\nPYTHON", 1)[0]
+    output = tmp_path / "assets.json"
+    result = subprocess.run(
+        [sys.executable, "-", model, tier, str(catalog), str(output)],
+        input=python,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "PPU_CI_RECIPE_HARDWARE": hardware,
+            "HF_HOME": str(cache),
+        },
+        text=True,
+        capture_output=True,
+    )
+    assert (result.returncode == 0) is success, result.stderr
+    if success and not cache_hit:
+        assert json.loads(output.read_text()) == {entry["asset"]: str(canonical)}
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(
     ("tier", "expected_install"),
     [
         ("model_sanity", True),
@@ -8428,7 +8499,7 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
             yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
         )
         report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
-        assert report["checked_combinations"] == 2
+        assert report["checked_combinations"] == 3
 
 
 def test_diff_reports_historical_base_noop_long_context_deletions(

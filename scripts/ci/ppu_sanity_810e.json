@@ -1,8 +1,6 @@
 [
   {
     "key": "deepseek-v4.1-flash_1017_int8_tp8",
-    "recipe_model_id": "T-HEAD/DeepSeek-V4.1-Flash-1017-W8A8-INT8",
-    "recipe_asset": "deepseek-v4.1-flash-w8a8-int8",
     "checkpoint": "LLM/T-HEAD/v4.1/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8",
     "cards": 8,
     "served_model_name": "DeepSeek-V4.1-Flash-1017",
@@ -55,8 +53,6 @@
   },
   {
     "key": "minimax-m3-bf16_tp16",
-    "recipe_model_id": "MiniMaxAI/MiniMax-M3",
-    "recipe_asset": "minimax-m3-bf16-810e",
     "checkpoint": "LLM/minimax/M3/MiniMax-M3",
     "cards": 16,
     "args": ["--tensor-parallel-size", "16", "--gpu-memory-utilization", "0.9", "--max-model-len", "auto", "--block-size", "128", "--reasoning-parser", "minimax_m3", "--tool-call-parser", "minimax_m3", "--enable-auto-tool-choice", "--no-enable-prefix-caching"]
