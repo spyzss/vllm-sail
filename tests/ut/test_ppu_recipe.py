@@ -181,6 +181,7 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--speculative-config")
     parser.add_argument("--attention-config")
     parser.add_argument("--compilation-config")
+    parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--enable-prefix-caching", action="store_true")
     parser.add_argument("--no-enable-prefix-caching", action="store_true")
