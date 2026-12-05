@@ -104,6 +104,8 @@ variants:
     extra_args:
       - --tensor-parallel-size
       - "16"
+      - --kv-cache-dtype
+      - auto
     extra_env: {}
   w8a8_int8:
     precision: w8a8_int8

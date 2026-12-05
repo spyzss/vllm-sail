@@ -82,6 +82,12 @@ variants:
     extra_args:
       - --tensor-parallel-size
       - "16"
+      - --moe-backend
+      - auto
+      - --max-model-len
+      - "16384"
+      - --max-num-seqs
+      - "16"
     extra_env:
       VLLM_ENGINE_READY_TIMEOUT_S: "6000"
       VLLM_PPU_DENSE_BACKEND: triton
