@@ -522,7 +522,29 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             assert "default_branch" in script_body
             assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
             assert "core.setOutput('image', image);" in script_body
-            k8s_leaf_scripts.add(script_body)
+            if name == "_ppu-recipe-fast-sanity.yaml":
+                assert set_image["env"]["NIGHTLY_RUNTIME_IMAGE"] == (
+                    "${{ inputs.runtime_image }}"
+                )
+                assert set_image["env"]["SKIP_WHEEL_BUILD"] == (
+                    "${{ inputs.skip_wheel_build }}"
+                )
+                assert (
+                    "const override = process.env.NIGHTLY_RUNTIME_IMAGE || '';"
+                    in script_body
+                )
+                assert "const image = override || parsed.runtime_image;" in script_body
+                assert (
+                    "if (!ok || (override && !override.includes('@'))) {" in script_body
+                )
+                assert (
+                    "if (process.env.SKIP_WHEEL_BUILD === 'true' && !pinnedDigest) {"
+                    in script_body
+                )
+                assert "core.setOutput('digest', pinnedDigest);" in script_body
+            else:
+                assert "NIGHTLY_RUNTIME_IMAGE" not in set_image["env"]
+                k8s_leaf_scripts.add(script_body)
         else:
             assert set_image["if"] == "github.event_name != 'pull_request'"
             assert set_image["uses"] == "actions/github-script@v7"
@@ -546,7 +568,7 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     )
     assert "secrets" not in build_job
     for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
-        assert "image" not in pipeline["jobs"][job]["with"]
+        assert not {"image", "runtime_image"} & pipeline["jobs"][job]["with"].keys()
     for name in (
         "_ppu-pin-ut.yaml",
         "_ppu-model-tests.yaml",
