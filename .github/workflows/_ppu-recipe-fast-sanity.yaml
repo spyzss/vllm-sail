@@ -133,7 +133,8 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 2 || 6 }}
+      # Leave room for whole-node jobs alongside pin UT and strict upstream reuse.
+      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 2 || (inputs.pr_mode && 4 || 6) }}
       matrix:
         model: ${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}').include }}
     defaults:
