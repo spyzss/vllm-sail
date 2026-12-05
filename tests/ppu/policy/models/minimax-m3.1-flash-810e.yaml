@@ -39,7 +39,7 @@ tiers:
         dataset: gsm8k@2026-11
         limit: null
         seed: 42
-        eval_batch_size: 128
+        eval_batch_size: 32
         generation:
           temperature: 1.0
           top_p: 0.95
