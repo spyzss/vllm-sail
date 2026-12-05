@@ -15,6 +15,10 @@
     "asset": "kimi-k2.6-w4a8-int8",
     "checkpoint_name": "Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken"
   },
+  "T-HEAD/Kimi-K3-W4A8-INT8": {
+    "asset": "kimi-k3-w4a8-int8",
+    "checkpoint_name": "Kimi-K3-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken"
+  },
   "T-HEAD/MiniMax-M3.1-Flash-W8A8-INT8": {
     "asset": "minimax-m3.1-flash-w8a8-int8",
     "checkpoint_name": "MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken"

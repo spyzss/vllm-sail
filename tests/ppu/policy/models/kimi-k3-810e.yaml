@@ -1,0 +1,17 @@
+schema_version: ppu-test-policy/v1
+model_id: moonshotai/Kimi-K3
+recipe: tests/ppu/recipes/moonshotai/Kimi-K3.yaml
+hardware: zhenwu_810e
+variant: w4a8_int8
+tiers:
+  fast_sanity:
+    preset: prefill
+    pr_default: false
+    dummy_weights: false
+    layer_override: null
+    cache: enabled
+    probe:
+      prompt: "Compute 6 * 7 and reply with the integer only."
+      expected_substring: "42"
+      max_tokens: 128
+      temperature: 0.0
