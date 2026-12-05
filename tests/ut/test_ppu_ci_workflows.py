@@ -1947,7 +1947,12 @@ def test_accuracy_nightly_routes_selected_models(
     assert values.get("recipe_models", "") == (recipe_slugs or "")
     expected_810e = []
     if recipe_slugs == "":
-        expected_810e = ["deepseek-v4-flash-810e", "qwen3.8-27b-810e"]
+        expected_810e = [
+            "deepseek-v4-flash-810e",
+            "deepseek-v4.1-flash-810e",
+            "minimax-m3-810e",
+            "qwen3.8-27b-810e",
+        ]
     elif models == "recipe:deepseek-v4-flash-810e":
         expected_810e = ["deepseek-v4-flash-810e"]
     selected_810e = json.loads(matrix_810e or '{"include":[]}').get("include")
