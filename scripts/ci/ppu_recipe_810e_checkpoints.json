@@ -19,6 +19,10 @@
     "asset": "minimax-m3.1-flash-w8a8-int8",
     "checkpoint_name": "MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken"
   },
+  "T-HEAD/MiniMax-M3-W8A8-INT8": {
+    "asset": "minimax-m3-w8a8-int8",
+    "checkpoint_name": "MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken"
+  },
   "T-HEAD/Qwen3.5-397B-A17B-W8A8-INT8": {
     "asset": "qwen3.5-397b-a17b-w8a8-int8",
     "checkpoint_name": "Qwen3.5-397B-A17B-W8A8-INT8"
