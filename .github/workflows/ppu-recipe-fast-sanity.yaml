@@ -1,9 +1,15 @@
 name: PPU recipe fast sanity dispatch
-run-name: "PPU recipe fast_sanity: ${{ inputs.models || 'all' }}"
+run-name: >-
+  ${{ inputs.run_full_pr_hardware && 'PPU full PR hardware trial' ||
+  format('PPU recipe fast_sanity: {0}', inputs.models || 'all') }}
 
 on:
   workflow_dispatch:
     inputs:
+      run_full_pr_hardware:
+        description: Run the full PR hardware workflow with both device pools
+        type: boolean
+        default: false
       models:
         description: Comma-separated recipe policy slugs (blank = all)
         required: false
@@ -25,7 +31,7 @@ cache-mode: none
 jobs:
   build:
     name: Build PPU wheels
-    if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
+    if: ${{ !inputs.run_full_pr_hardware && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' }}
     uses: ./.github/workflows/_ppu-build.yaml
     with:
       pr_head_sha: ${{ github.sha }}
@@ -35,7 +41,7 @@ jobs:
     name: Recipe fast sanity
     needs: build
     if: >-
-      ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
+      ${{ !cancelled() && !inputs.run_full_pr_hardware && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
       needs.build.result == 'success' }}
     permissions:
       contents: read
@@ -48,3 +54,15 @@ jobs:
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
       hardware: ${{ inputs.hardware }}
+
+  full-pr-hardware:
+    name: Full PR hardware trial
+    if: inputs.run_full_pr_hardware
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ppu-build-and-test.yaml
+    with:
+      pr_head_sha: ${{ github.sha }}
+      resolve_native_donors: true
+      run_all_tests: true
