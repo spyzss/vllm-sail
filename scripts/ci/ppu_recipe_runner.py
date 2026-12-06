@@ -414,7 +414,9 @@ def _parse_prometheus_metric(metrics_text: str, metric_name: str) -> float | Non
     return total if found else None
 
 
-def _drain_and_reset_cache(port: int, *, timeout: int = 120) -> dict[str, Any]:
+def _drain_and_reset_cache(
+    port: int, *, timeout: int = 120
+) -> tuple[dict[str, Any], dict[str, float]]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10) as resp:
@@ -441,7 +443,15 @@ def _drain_and_reset_cache(port: int, *, timeout: int = 120) -> dict[str, Any]:
             body_json = None
         if isinstance(body_json, dict) and body_json.get("success") is False:
             raise RuntimeError(f"/reset_prefix_cache reported failure: {body_json}")
-    return {"cache_reset_evidence": "endpoint_ack_only", "http_status": 200}
+    counters = {}
+    for name, metric in (
+        ("generated_tokens", "vllm:generation_tokens_total"),
+        ("finished_requests", "vllm:request_success_total"),
+    ):
+        value = _parse_prometheus_metric(text, metric)
+        if value is not None and math.isfinite(value) and value >= 0:
+            counters[name] = value
+    return {"cache_reset_evidence": "endpoint_ack_only", "http_status": 200}, counters
 
 
 def assess_per_question_baseline(
@@ -1234,7 +1244,7 @@ def run_model_sanity(
             )
 
         # 3. Drain & clear prefix cache on the SAME server before bench
-        reset_before_bench = _drain_and_reset_cache(port)
+        reset_before_bench, engine_counters = _drain_and_reset_cache(port)
 
         # 4. Micro-perf bench (C=1, C=16) marked sanity_throughput_guard
         bench_stage = stages["bench"]
@@ -1265,23 +1275,25 @@ def run_model_sanity(
                 trust_remote_code=trust_remote,
                 result_dir=bench_dir,
             )
+            counters_before = engine_counters
             raw_warmup = _run_vllm_bench(
                 **bench_kwargs,
                 num_prompts=warmup_n,
                 result_filename=f"warmup_c{conc}.json",
             )
-            _drain_and_reset_cache(port)
+            _, engine_counters = _drain_and_reset_cache(port)
             raw_bench = None
             failed_phase = "warmup"
             if _bench_completed(raw_warmup, warmup_n):
+                counters_before = engine_counters
                 raw_bench = _run_vllm_bench(
                     **bench_kwargs,
                     num_prompts=req_n,
                     result_filename=f"bench_c{conc}.json",
                 )
-                _drain_and_reset_cache(port)
+                _, engine_counters = _drain_and_reset_cache(port)
                 failed_phase = None if _bench_completed(raw_bench, req_n) else "measure"
-            bench_results[f"c{conc}"] = {
+            result = {
                 "concurrency": int(conc),
                 "warmup_prompts": warmup_n,
                 "num_prompts": req_n,
@@ -1291,6 +1303,17 @@ def run_model_sanity(
                 "warmup_metrics": raw_warmup,
                 "metrics": raw_bench,
             }
+            if failed_phase:
+                # The client only counts successful streams. Compare that count
+                # with the engine's own totals for the failed phase.
+                deltas = {
+                    name: value - counters_before[name]
+                    for name, value in engine_counters.items()
+                    if name in counters_before and value >= counters_before[name]
+                }
+                if deltas:
+                    result["failed_phase_engine_counters"] = deltas
+            bench_results[f"c{conc}"] = result
         bench_s = round(time.monotonic() - bench_t0, 3)
         bench_ok = bool(bench_results) and all(
             result["status"] == "pass" for result in bench_results.values()

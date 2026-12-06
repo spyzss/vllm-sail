@@ -1395,11 +1395,16 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
             "completion_tokens": 1,
         },
     )
-    monkeypatch.setattr(
-        ppu_recipe_runner,
-        "_drain_and_reset_cache",
-        lambda port: {"cache_reset_evidence": "endpoint_ack_only", "http_status": 200},
-    )
+    bench_request_counts = []
+
+    def fake_drain(port):
+        requests = sum(bench_request_counts)
+        return (
+            {"cache_reset_evidence": "endpoint_ack_only", "http_status": 200},
+            {"finished_requests": requests, "generated_tokens": requests * 512},
+        )
+
+    monkeypatch.setattr(ppu_recipe_runner, "_drain_and_reset_cache", fake_drain)
 
     class _FakeEvalModule:
         @staticmethod
@@ -1446,6 +1451,7 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
 
     def fake_bench(**kw):
         bench_calls.append(kw)
+        bench_request_counts.append(kw["num_prompts"])
         return {
             **(
                 counts
@@ -1514,7 +1520,16 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
     assert res["accuracy"]["per_question"]["count"] == 2
     assert res["accuracy"]["per_question"]["status"] == "baseline_incomplete"
     assert set(res["bench"].keys()) == {"c1", "c16"}
-    assert res["bench"]["c16"]["failed_phase"] == failed_phase
+    c16 = res["bench"]["c16"]
+    assert c16["failed_phase"] == failed_phase
+    if failed_phase:
+        failed_phase_requests = 8 if failed_phase == "warmup" else 32
+        assert c16["failed_phase_engine_counters"] == {
+            "finished_requests": failed_phase_requests,
+            "generated_tokens": failed_phase_requests * 512,
+        }
+    else:
+        assert "failed_phase_engine_counters" not in c16
     expected_prompts = [2, 8, 8] if failed_phase == "warmup" else [2, 8, 8, 32]
     assert [c["num_prompts"] for c in bench_calls] == expected_prompts
     assert all(c["range_ratio"] == 0.0 for c in bench_calls)
