@@ -516,7 +516,16 @@ PY
         export PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
         export RESULTS_DIR="${artifacts_dir}"
         export VLLM_PORT="${VLLM_PORT:-9985}"
-        bash "${source_dir}/scripts/ci/ppu_e2e_recipe_sanity.sh"
+        recipe_command=(bash "${source_dir}/scripts/ci/ppu_e2e_recipe_sanity.sh")
+        if [[ -n "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES:-}" ]]; then
+            if [[ ! "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+                echo "SAIL_K8S_RECIPE_TIMEOUT_MINUTES must be a positive integer" >&2
+                exit 2
+            fi
+            # Keep the artifact packer outside the workload's signal group.
+            recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
+        fi
+        "${recipe_command[@]}"
         ;;
     model-test)
         MODEL_ID=${MODEL_ID:-${MODEL_PATH:-}}

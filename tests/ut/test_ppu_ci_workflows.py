@@ -4471,20 +4471,26 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
 @pytest.mark.parametrize(
     "hardware,tier,model_key,expected",
     [
-        ("zhenwu_810e", "model_sanity", "minimax-m3-810e", (185, 25, 150)),
-        ("zhenwu_810e", "model_sanity", "minimax-m3.1-flash-810e", (185, 25, 150)),
-        ("zhenwu_810e", "model_sanity", "qwen3.8-27b-810e", (120, 25, 85)),
-        ("zhenwu_m890", "model_sanity", "minimax-m3", (120, 25, 85)),
-        ("zhenwu_810e", "fast_sanity", "minimax-m3-810e", (60, 15, 35)),
-        ("zhenwu_810e", "fast_sanity", "minimax-m3.1-flash-810e", (60, 15, 35)),
-        ("zhenwu_m890", "fast_sanity", "minimax-m3", (60, 15, 35)),
+        ("zhenwu_810e", "model_sanity", "minimax-m3-810e", (220, 25, 185, "180")),
+        (
+            "zhenwu_810e",
+            "model_sanity",
+            "minimax-m3.1-flash-810e",
+            (220, 25, 185, "180"),
+        ),
+        ("zhenwu_810e", "model_sanity", "qwen3.8-27b-810e", (120, 25, 85, "")),
+        ("zhenwu_m890", "model_sanity", "minimax-m3", (120, 25, 85, "")),
+        ("zhenwu_810e", "fast_sanity", "minimax-m3-810e", (60, 15, 35, "")),
+        ("zhenwu_810e", "fast_sanity", "minimax-m3.1-flash-810e", (60, 15, 35, "")),
+        ("zhenwu_m890", "fast_sanity", "minimax-m3", (60, 15, 35, "")),
     ],
 )
 def test_recipe_timeouts_cover_full_weight_810e_minimax(
     hardware, tier, model_key, expected
 ):
     sanity = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]
-    cluster_run = next(s for s in sanity["steps"] if s.get("id") == "recipe")["with"]
+    cluster_step = next(s for s in sanity["steps"] if s.get("id") == "recipe")
+    cluster_run = cluster_step["with"]
     context = {
         "inputs.hardware": hardware,
         "inputs.tier": tier,
@@ -4494,10 +4500,13 @@ def test_recipe_timeouts_cover_full_weight_810e_minimax(
         sanity["timeout-minutes"],
         cluster_run["timeout_minutes"],
         cluster_run["execution_timeout_minutes"],
+        cluster_step["env"]["SAIL_K8S_RECIPE_TIMEOUT_MINUTES"],
     )
     assert tuple(expression(bound, context) for bound in bounds) == expected
-    job_timeout, queue_timeout, execution_timeout = expected
+    job_timeout, queue_timeout, execution_timeout, workload_timeout = expected
     assert job_timeout >= queue_timeout + execution_timeout + 10
+    if workload_timeout:
+        assert execution_timeout - int(workload_timeout) == 5
 
 
 def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(

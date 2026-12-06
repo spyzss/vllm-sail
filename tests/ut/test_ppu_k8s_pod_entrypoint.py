@@ -162,6 +162,18 @@ def test_k8s_pod_entrypoint_bash_syntax():
                 "PPU_CI_QUEUE_S": "12",
             },
         ),
+        pytest.param(
+            "recipe-sanity",
+            "ppu_e2e_recipe_sanity.sh",
+            {
+                "MODEL_ID": "zai-org/GLM-5",
+                "RECIPE_PATH": "tests/ppu/recipes/glm-5.3.yaml",
+                "POLICY_PATH": "tests/ppu/policy/models/glm-5.3.yaml",
+                "TIER": "fast_sanity",
+                "SAIL_K8S_RECIPE_TIMEOUT_MINUTES": "180",
+            },
+            id="recipe-timeout-keeps-partial-artifacts",
+        ),
         (
             "model-test",
             "ppu_e2e_smoke.sh",
@@ -221,10 +233,21 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         "PPU_CI_DG_CACHE_DIR": str(dg_cache),
         **extra_env,
     }
+    uses_timeout = bool(extra_env.get("SAIL_K8S_RECIPE_TIMEOUT_MINUTES"))
+    if uses_timeout:
+        _write_exec(
+            bin_dir / "timeout",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'test "$1" = "--kill-after=15s" && test "$2" = "180m"\n'
+            "shift 2\n"
+            '"$@"\n'
+            "exit 124\n",
+        )
     res = subprocess.run(
         ["bash", str(ENTRYPOINT), mode], env=env, capture_output=True, text=True
     )
-    assert res.returncode == 0, res.stderr
+    assert res.returncode == (124 if uses_timeout else 0), res.stderr
 
     members = _extract_stdout_bundle(res.stdout)
     expected_key = "reuse/probe.txt" if mode == "upstream-reuse" else "probe.txt"
