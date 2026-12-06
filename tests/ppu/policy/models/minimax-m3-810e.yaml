@@ -36,7 +36,7 @@ tiers:
         preset: prefill
         cache: enabled
         dataset: gsm8k@2026-11
-        limit: null
+        limit: 32
         seed: 42
         eval_batch_size: 128
         generation:

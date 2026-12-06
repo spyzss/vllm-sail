@@ -4471,7 +4471,7 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
 @pytest.mark.parametrize(
     "hardware,tier,model_key,expected",
     [
-        ("zhenwu_810e", "model_sanity", "minimax-m3-810e", (220, 25, 185, "180")),
+        ("zhenwu_810e", "model_sanity", "minimax-m3-810e", (120, 25, 40, "35")),
         (
             "zhenwu_810e",
             "model_sanity",
