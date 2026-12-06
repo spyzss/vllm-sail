@@ -137,11 +137,11 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
       fail-fast: false
-      # Two 8-PPU fast sanity jobs can share one 16-PPU 810E node.
+      # Two 16-PPU 810E nodes can fit four 8-PPU fast sanity jobs.
       # Keep Nightly at two jobs and leave room for the 890P pin and reuse tests.
       max-parallel: >-
         ${{ inputs.hardware == 'zhenwu_810e' &&
-        (inputs.tier == 'fast_sanity' && 3 || 2) || (inputs.pr_mode && 4 || 6) }}
+        (inputs.tier == 'fast_sanity' && 4 || 2) || (inputs.pr_mode && 4 || 6) }}
       matrix:
         model: ${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}').include }}
     defaults:
