@@ -4508,7 +4508,7 @@ def test_fast_sanity_skips_prepare_and_sets_parallel_limit_by_hardware(
     sanity = fast["sanity"]
     parallel = sanity["strategy"]["max-parallel"]
     for pr_mode in (True, False):
-        for tier, limit in (("fast_sanity", 3), ("model_sanity", 2)):
+        for tier, limit in (("fast_sanity", 4), ("model_sanity", 2)):
             assert (
                 expression(
                     parallel,
