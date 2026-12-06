@@ -1685,6 +1685,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
         "needs.select.outputs.run_recipe": "true",
     }
     fast_manual = workflow("ppu-recipe-fast-sanity.yaml")["jobs"]
+    assert fast_manual["build"]["with"]["resolve_native_donors"] is True
     fast_leaf = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]
     model_leaf = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]
     accuracy_nightly = workflow("ppu-accuracy-nightly.yaml")["jobs"]
