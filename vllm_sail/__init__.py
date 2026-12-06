@@ -15,6 +15,8 @@ including model registration. :func:`register_model` remains public for
 backward compatibility and focused tests, but is not a separate entry point.
 """
 
+import os
+
 from vllm_sail.logger import configure_sail_logging
 
 configure_sail_logging()
@@ -92,6 +94,15 @@ def register_out_of_tree() -> None:
     check_vllm_compatibility()
 
     if not _PATCHES_APPLIED:
+        if os.environ.get("VLLM_SAIL_DIAGNOSE_WORKER_STACKS") == "1":
+            import faulthandler
+            from multiprocessing import current_process
+
+            prefix, _, rank = current_process().name.rpartition("-")
+            if prefix == "VllmWorker" and rank.isdecimal():
+                # Stagger the dumps so worker stacks do not interleave.
+                faulthandler.dump_traceback_later(1080 + 3 * int(rank), repeat=True)
+
         import vllm_sail.patch
 
         vllm_sail.patch.install()

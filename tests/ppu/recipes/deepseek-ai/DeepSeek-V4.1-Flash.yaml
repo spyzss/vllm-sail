@@ -88,7 +88,8 @@ variants:
       - "16384"
       - --max-num-seqs
       - "16"
-    extra_env: {}
+    extra_env:
+      VLLM_SAIL_DIAGNOSE_WORKER_STACKS: "1"
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
