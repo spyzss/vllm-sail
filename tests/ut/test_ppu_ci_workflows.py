@@ -1968,11 +1968,11 @@ def test_accuracy_nightly_routes_selected_models(
     expected_810e = []
     if recipe_slugs == "":
         expected_810e = [
+            "minimax-m3-810e",
+            "minimax-m3.1-flash-810e",
             "deepseek-v4-flash-810e",
             "deepseek-v4.1-flash-810e",
             "kimi-k2.6-810e",
-            "minimax-m3-810e",
-            "minimax-m3.1-flash-810e",
             "qwen3.5-397b-a17b-810e",
             "qwen3.8-27b-810e",
             "qwen3.8-flash-next-810e",

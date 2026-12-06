@@ -365,7 +365,11 @@ jobs:
               handle.write(f"recipe_models={models}\n")
               handle.write(f"run_recipe={str(bool(m890)).lower()}\n")
               handle.write(f"recipe_matrix={json.dumps({'include': m890})}\n")
-              lane = json.dumps({"include": by_hardware["zhenwu_810e"]}, separators=(",", ":"))
+              # Overlap the two longest full-weight evaluations at the start of the matrix.
+              lane_810e = by_hardware["zhenwu_810e"]
+              long_evaluations = {"minimax-m3-810e", "minimax-m3.1-flash-810e"}
+              lane_810e.sort(key=lambda entry: entry["key"] not in long_evaluations)
+              lane = json.dumps({"include": lane_810e}, separators=(",", ":"))
               handle.write(f"recipe_810e_matrix={lane}\n")
 
           def validate_light_perf_policy():
