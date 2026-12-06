@@ -88,6 +88,8 @@ variants:
       - "16384"
       - --max-num-seqs
       - "16"
+      - --compilation-config
+      - '{"cudagraph_mode":"PIECEWISE"}'
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
