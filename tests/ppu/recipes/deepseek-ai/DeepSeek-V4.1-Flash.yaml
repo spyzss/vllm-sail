@@ -88,6 +88,7 @@ variants:
       - "16384"
       - --max-num-seqs
       - "16"
+      - --no-enable-extensible-kv-cache
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
@@ -121,6 +122,8 @@ presets:
       - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":768}'
   decode_nographs:
     hardware: zhenwu_810e
+    remove_args:
+      - --no-enable-extensible-kv-cache
     variants:
       - w8a8_int8
     select:
