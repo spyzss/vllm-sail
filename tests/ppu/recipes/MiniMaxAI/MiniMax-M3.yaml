@@ -134,6 +134,7 @@ variants:
       - "0.95"
     extra_env:
       VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
+      VLLM_SAIL_MINIMAX_M3_MSA: "0"
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
