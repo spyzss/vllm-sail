@@ -23,7 +23,7 @@ tiers:
     stages:
       - id: sanity
         kind: sanity
-        preset: prefill
+        preset: tp8
         cache: enabled
         probe:
           prompt: "Compute 6 * 7 and reply with the integer only."
@@ -33,7 +33,7 @@ tiers:
           seed: 42
       - id: eval-gsm8k
         kind: evalscope
-        preset: prefill
+        preset: tp8
         cache: enabled
         dataset: gsm8k@2026-11
         limit: null
@@ -45,7 +45,7 @@ tiers:
           max_tokens: 10240
       - id: bench-micro
         kind: bench
-        preset: prefill
+        preset: tp8
         cache: enabled
         cache_mode: sanity_throughput_guard
         engine: vllm_bench

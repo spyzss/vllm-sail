@@ -119,6 +119,15 @@ presets:
       - "128"
       - --compilation-config
       - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":768}'
+  tp8:
+    hardware: zhenwu_810e
+    variants:
+      - w8a8_int8
+    select:
+      features:
+        spec_decoding: false
+    env:
+      VLLM_SAIL_USE_TRITON_INT8_QUANT: "0"
   decode_nographs:
     hardware: zhenwu_810e
     variants:
