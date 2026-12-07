@@ -279,8 +279,21 @@ with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         try:
             with open(full, "rb") as handle:
                 if is_log and fsize > max_log_bytes:
-                    handle.seek(fsize - max_log_bytes)
-                    payload = b"[truncated to last 2 MiB]\n" + handle.read(max_log_bytes)
+                    if rel == "results/vllm_serve_model_sanity.log":
+                        startup = handle.read(4 * max_log_bytes)
+                        remaining = fsize - len(startup)
+                        if remaining <= max_log_bytes:
+                            payload = startup + handle.read()
+                        else:
+                            handle.seek(fsize - max_log_bytes)
+                            payload = (
+                                startup
+                                + b"\n[intervening log truncated]\n"
+                                + handle.read(max_log_bytes)
+                            )
+                    else:
+                        handle.seek(fsize - max_log_bytes)
+                        payload = b"[truncated to last 2 MiB]\n" + handle.read(max_log_bytes)
                 else:
                     payload = handle.read()
         except OSError:
