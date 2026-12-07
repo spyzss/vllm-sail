@@ -100,6 +100,8 @@ presets:
     args:
       - --gpu-memory-utilization
       - "0.9"
+      - --max-num-batched-tokens
+      - "32768"
   decode:
     remove_args:
       - --tensor-parallel-size
