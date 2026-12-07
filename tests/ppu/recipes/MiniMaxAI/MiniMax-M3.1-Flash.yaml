@@ -164,6 +164,7 @@ presets:
           - "0.95"
         json_args:
           --speculative-config:
+            attention_backend: FLASH_ATTN
             kv_cache_dtype: bfloat16
   pd_decode:
     topology:
@@ -202,6 +203,7 @@ presets:
           - "0.95"
         json_args:
           --speculative-config:
+            attention_backend: FLASH_ATTN
             kv_cache_dtype: bfloat16
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
