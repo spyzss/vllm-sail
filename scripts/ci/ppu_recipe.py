@@ -72,6 +72,7 @@ POLICY_TIERS = frozenset({"fast_sanity", "model_sanity", "nightly", "release"})
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -447,7 +448,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
