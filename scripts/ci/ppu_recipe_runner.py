@@ -43,7 +43,6 @@ from ppu_recipe import (  # noqa: E402
     _validate_resolved_topology_and_placeholders,
     check_single_node_sanity_compatibility,
     infer_fast_sanity_layer_override,
-    recipe_server_environment,
     redact_and_verify_public_payload,
     resolve_local_checkpoint_dir,
     resolve_recipe,
@@ -702,7 +701,9 @@ def _launch_resolved_server(
     model_dir: Path | None = None,
     max_devices: int | None = None,
 ) -> subprocess.Popen[bytes]:
-    env = recipe_server_environment(resolved)
+    env = dict(os.environ)
+    env.update({k: str(v) for k, v in resolved.get("server_env", {}).items()})
+    env.update({k: str(v) for k, v in resolved.get("runtime_env", {}).items()})
     if "flags" in resolved and "topology" in resolved:
         _validate_resolved_topology_and_placeholders(
             resolved, context="launch_resolved_server", base_env=env
@@ -877,7 +878,10 @@ def run_fast_sanity(
         assets_map_path=assets_map,
         port=port,
     )
-    effective_env = recipe_server_environment(base_resolved)
+    effective_env = {
+        **os.environ,
+        **{k: str(v) for k, v in base_resolved.get("server_env", {}).items()},
+    }
     eff_max_devices = _resolve_runner_device_budget(
         base_resolved, max_devices=max_devices, env=effective_env
     )
@@ -1134,7 +1138,10 @@ def run_model_sanity(
         port=port,
         served_model_name=f"recipe-ms-{secrets.token_hex(4)}",
     )
-    ms_effective_env = recipe_server_environment(resolved)
+    ms_effective_env = {
+        **os.environ,
+        **{k: str(v) for k, v in resolved.get("server_env", {}).items()},
+    }
     ms_max_devices = _resolve_runner_device_budget(
         resolved, max_devices=max_devices, env=ms_effective_env
     )

@@ -116,7 +116,7 @@ in that order. Policy runtime switches are applied last.
 
 - Preset overrides are keyed by hardware ID or variant name. Their keys must
   respect the preset's `hardware` and `variants` selectors. Within an override,
-  use `topology`, `tp`, `select`, `args`, `env`, `unset_env`, `remove_args`, or
+  use `topology`, `tp`, `select`, `args`, `env`, `remove_args`, or
   `json_args`. For example, an MXFP4-only PD override can pin `--block-size 256`.
   `json_args` deep-merges recognized JSON options, including `--kernel-config`
   and `--speculative-config`.
@@ -124,12 +124,8 @@ in that order. Policy runtime switches are applied last.
   the selected feature arguments. `false` disables a feature. `true` enables it
   with its default mode (or first mode if no default is declared). A non-empty
   string selects a named mode, such as `spec_decoding: dspark`.
-- `unset_env` removes inherited server environment variables. Use it in the
-  model, variant, recipe-level hardware override, preset, or preset override.
-  Within a layer, removal wins over a setting of the same name. A later layer
-  can set the variable again. Only allowed environment prefixes can be unset,
-  including `SAILSHMEM_*` and `NVSHMEM_*` for removal. List `DEEPEP_*` and other
-  external names in `ppu.external_env` when setting or unsetting them.
+- List `DEEPEP_*` and other external environment variables in `ppu.external_env`
+  before setting them in a recipe.
 
 ### Placeholder Validation Contract
 

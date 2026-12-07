@@ -157,14 +157,13 @@ presets:
       VLLM_ENGINE_READY_TIMEOUT_S: "60000"
       VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: "1"
       DEEPEP_NUM_MAX_ICN_PEERS: "32"
-    unset_env:
-      - SAILSHMEM_DISABLE_MNNVL
 notes: >-
   Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
   performance baseline (TP8, FP8 KV cache, block size 256, FULL_DECODE_ONLY
   compilation config, and DeepSeek V4 parsers). Static catalog entries add
   prefill/decode slots, the 16-card Zhenwu 810E w8a8_int8 variant, and a
   four-node Zhenwu M890 DP32+EP decode slot with DSpark and MNNVL. Run all
-  32 cards in one ICN domain. Use --api-server-count 8 on rank 0. On ranks
-  1–3, omit --api-server-count and append --headless. Prefix caching is
-  controlled by the test policy.
+  32 cards in one ICN domain. Launch each rank without
+  SAILSHMEM_DISABLE_MNNVL in its environment. Use --api-server-count 8 on
+  rank 0. On ranks 1–3, omit --api-server-count and append --headless.
+  Prefix caching is controlled by the test policy.

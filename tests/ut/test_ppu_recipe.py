@@ -1108,48 +1108,23 @@ def test_preset_overrides_select_topology_and_json_per_target(tmp_path: Path) ->
         ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
 
 
-def test_unset_env_precedence_and_server_process(tmp_path, monkeypatch) -> None:
+def test_external_deepep_env_in_preset_overrides(tmp_path) -> None:
     doc = yaml.safe_load(
         (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text()
     )
     peers = "DEEPEP_NUM_MAX_ICN_PEERS"
-    shmem = "SAILSHMEM_DISABLE_MNNVL"
-    if peers not in doc["ppu"]["external_env"]:
-        doc["ppu"]["external_env"].append(peers)
-    doc["model"]["base_env"][peers] = "32"
-    doc["model"]["unset_env"] = [shmem]
     preset = doc["presets"]["decode"]
-    preset["unset_env"] = [peers]
+    preset.setdefault("env", {})[peers] = "32"
     preset["variant_overrides"] = {"default": {"env": {peers: "16"}}}
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(doc))
     resolved = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
     assert resolved["server_env"][peers] == "16"
-    assert resolved["unset_env"] == [shmem]
 
     del preset["variant_overrides"]
     path.write_text(yaml.safe_dump(doc))
-    unset = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
-    assert peers not in unset["server_env"]
-    assert unset["unset_env"] == [peers, shmem]
-    assert unset["config_digest"] != resolved["config_digest"]
-    monkeypatch.setenv(peers, "99")
-    monkeypatch.setenv(shmem, "1")
-    unset["argv"] = [
-        sys.executable,
-        "-c",
-        f"import os; assert {peers!r} not in os.environ and {shmem!r} not in os.environ",
-    ]
-    proc = ppu_recipe_runner._launch_resolved_server(
-        unset, log_path=tmp_path / "server.log", max_devices=8
-    )
-    assert proc.wait(timeout=10) == 0
-    assert os.environ[peers] == "99"
-
-    doc["model"]["unset_env"] = ["CUDA_VISIBLE_DEVICES"]
-    with pytest.raises(ppu_recipe.ValidationError, match="must not be unset"):
-        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
-    doc["model"]["unset_env"] = [shmem]
+    without_override = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    assert without_override["server_env"][peers] == "32"
     doc["ppu"]["external_env"].remove(peers)
     with pytest.raises(
         ppu_recipe.ValidationError, match="must be listed in ppu.external_env"
