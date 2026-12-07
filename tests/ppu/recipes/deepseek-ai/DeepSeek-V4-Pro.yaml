@@ -63,7 +63,7 @@ features:
       dspark:
         args:
           - --speculative-config
-          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}'
+          - &dspark_config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}'
 variants:
   default:
     precision: mxfp4
@@ -121,10 +121,12 @@ presets:
       devices_per_node: 8
     select:
       features:
-        spec_decoding: dspark
+        spec_decoding: true
     remove_args:
       - --tensor-parallel-size
     args:
+      - --speculative-config
+      - *dspark_config
       - --data-parallel-size
       - "32"
       - --data-parallel-size-local

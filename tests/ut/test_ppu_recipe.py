@@ -805,6 +805,16 @@ def test_resolve_deepseek_v41_and_v4_pro_recipes() -> None:
         "num_hidden_layers": 5
     }
 
+    v4p_ep = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml", preset="decode_ep"
+    )
+    idx_spec = v4p_ep["flags"].index("--speculative-config")
+    assert json.loads(v4p_ep["flags"][idx_spec + 1]) == {
+        "method": "dspark",
+        "num_speculative_tokens": 5,
+        "draft_sample_method": "probabilistic",
+    }
+
 
 def test_resolve_kimi_k26_recipe_and_sampling_contract() -> None:
     recipe = RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml"
