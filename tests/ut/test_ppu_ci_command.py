@@ -1883,7 +1883,7 @@ def test_reuse_acceptance_inputs_are_in_the_ci_equivalence_inventory(path):
 
 @pytest.mark.parametrize(
     "path",
-    ["tests/upstream_reuse/blacklist.json", "tests/support/new_helper.py"],
+    ["tests/upstream_reuse/modules/kv_cache.txt", "tests/support/new_helper.py"],
 )
 @pytest.mark.parametrize("deleted", [False, True])
 def test_new_or_deleted_reuse_inputs_block_old_successful_ci(
@@ -3269,7 +3269,7 @@ def test_validate_rejects_control_char_repo_path(github_output):
 
 
 @pytest.mark.parametrize(
-    "path", ["tests/ppu/README.md", "tests/upstream_reuse/blacklist.json"]
+    "path", ["tests/ppu/README.md", "tests/upstream_reuse/modules/kv_cache.txt"]
 )
 def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     path, github_output
@@ -3315,13 +3315,14 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
 
 REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
 REUSE_RUNNER = "scripts/ci/ppu_upstream_reuse.py"
-REUSE_BLACKLIST = "tests/upstream_reuse/blacklist.json"
+REUSE_LIST = "tests/upstream_reuse/modules/kv_cache.txt"
 
 
 @pytest.mark.parametrize(
     "extra_path,expected",
     [
         (None, "true"),
+        ("tests/upstream_reuse/modules/prefix_cache.txt", "true"),
         ("tests/upstream_reuse/debug-requirements.txt", "false"),
         (REUSE_RUNNER, "false"),
         ("tests/conftest.py", "false"),
@@ -3331,11 +3332,11 @@ REUSE_BLACKLIST = "tests/upstream_reuse/blacklist.json"
         (REUSE_LAUNCHER, "false"),
     ],
 )
-def test_validate_selects_upstream_reuse_only_for_blacklist_changes(
+def test_validate_selects_upstream_reuse_only_for_module_list_changes(
     extra_path, expected, github_output
 ):
     control, gh, _ = executor_setup()
-    files = [{"filename": REUSE_BLACKLIST, "status": "modified"}]
+    files = [{"filename": REUSE_LIST, "status": "modified"}]
     if extra_path:
         files.append({"filename": extra_path, "status": "modified"})
     gh.add(
@@ -3345,7 +3346,12 @@ def test_validate_selects_upstream_reuse_only_for_blacklist_changes(
     )
     gh.page("/pulls/7/files", files)
     runner_entries = [tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_RUNNER)]
-    add_tree(gh, SHA, tree_payload([*runner_entries, tree_entry(REUSE_BLACKLIST)]))
+    lists = [
+        tree_entry(file["filename"])
+        for file in files
+        if file["filename"].startswith("tests/upstream_reuse/modules/")
+    ]
+    add_tree(gh, SHA, tree_payload([*runner_entries, *lists]))
     add_tree(gh, ENV["GITHUB_SHA"], tree_payload(runner_entries))
     control.validate()
     outputs = dict(
@@ -3363,18 +3369,18 @@ def test_validate_selects_upstream_reuse_only_for_blacklist_changes(
                 [
                     tree_entry(REUSE_LAUNCHER, oid=OLD),
                     tree_entry(REUSE_RUNNER),
-                    tree_entry(REUSE_BLACKLIST),
+                    tree_entry(REUSE_LIST),
                 ]
             ),
             id="old-launcher",
         ),
         pytest.param(
-            tree_payload([tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_BLACKLIST)]),
+            tree_payload([tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_LIST)]),
             id="missing-runner",
         ),
         pytest.param(
             tree_payload([tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_RUNNER)]),
-            id="missing-blacklist",
+            id="missing-list",
         ),
         pytest.param(http_error(503), id="tree-unavailable"),
     ],
@@ -3388,7 +3394,7 @@ def test_validate_keeps_cpu_ut_when_reuse_launcher_cannot_be_verified(
         "/pulls/7/files",
         [
             {
-                "filename": REUSE_BLACKLIST,
+                "filename": REUSE_LIST,
                 "status": "modified",
             }
         ],
@@ -3415,7 +3421,7 @@ def test_validate_keeps_other_ci_for_release_incomplete_or_mixed_scope(
 ):
     control, gh, _ = executor_setup()
     file = {
-        "filename": REUSE_BLACKLIST,
+        "filename": REUSE_LIST,
         "status": "modified",
     }
     if previous_filename:

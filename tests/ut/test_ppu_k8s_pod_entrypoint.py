@@ -192,9 +192,9 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
     src = staged / ".ppu-test-source-100-1"
     if mode == "upstream-reuse":
-        blacklist = src / "tests/upstream_reuse/blacklist.json"
-        blacklist.parent.mkdir(parents=True)
-        blacklist.write_text("{}\n")
+        module_list = src / "tests/upstream_reuse/modules/kv_cache.txt"
+        module_list.parent.mkdir(parents=True)
+        module_list.write_text("tests/test_kv.py\n")
 
     hf_home = tmp_path / "hf_cache"
     (hf_home / "hub").mkdir(parents=True)
@@ -217,7 +217,7 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         f'printf "mode={mode} cvd=%s vllm=%s sail=%s\\n" '
         '"$CUDA_VISIBLE_DEVICES" "$EXPECTED_VLLM_COMMIT" "$EXPECTED_SAIL_COMMIT" '
         '> "${out_dir}/probe.txt"\n'
-        'if [[ -n "${REUSE_BLACKLIST:-}" ]]; then cp "$REUSE_BLACKLIST" "${out_dir}/blacklist.json"; fi\n'
+        'if [[ -n "${REUSE_MODULES_DIR:-}" ]]; then cp "$REUSE_MODULES_DIR/kv_cache.txt" "${out_dir}/kv_cache.txt"; fi\n'
         'ln -s /etc/passwd "${out_dir}/ignored-symlink.log"\n',
     )
 
@@ -251,7 +251,7 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     expected_key = "reuse/probe.txt" if mode == "upstream-reuse" else "probe.txt"
     assert expected_key in members
     if mode == "upstream-reuse":
-        assert members["reuse/blacklist.json"] == b"{}\n"
+        assert members["reuse/kv_cache.txt"] == b"tests/test_kv.py\n"
     assert "ignored-symlink.log" not in members
     assert "reuse/ignored-symlink.log" not in members
     expected_vllm = extra_env.get("PPU_CI_EXPECTED_VLLM_COMMIT", VLLM_SHA)

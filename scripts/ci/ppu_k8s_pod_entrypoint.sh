@@ -551,10 +551,10 @@ case "${mode}" in
         export VLLM_SOURCE_ROOT="${upstream_dir}"
         export REUSE_RESULTS_DIR="${artifacts_dir}/reuse"
         export TESTED_SAIL_COMMIT="${PPU_CI_SOURCE_SHA}"
-        # The workflow owns the runner. Allow a PR to change the blacklist data.
-        reuse_blacklist="${source_dir}/tests/upstream_reuse/blacklist.json"
-        if [[ -e "${reuse_blacklist}" || -L "${reuse_blacklist}" ]]; then
-            export REUSE_BLACKLIST="${reuse_blacklist}"
+        # The workflow owns the runner. Allow a PR to change the module lists.
+        reuse_modules="${source_dir}/tests/upstream_reuse/modules"
+        if [[ -e "${reuse_modules}" || -L "${reuse_modules}" ]]; then
+            export REUSE_MODULES_DIR="${reuse_modules}"
         fi
         bash "$(dirname -- "${BASH_SOURCE[0]}")/ppu_upstream_reuse.sh"
         ;;

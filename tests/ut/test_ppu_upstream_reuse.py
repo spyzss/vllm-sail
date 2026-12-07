@@ -9,19 +9,31 @@ from xml.etree import ElementTree
 import pytest
 
 RUNNER = Path(__file__).resolve().parents[2] / "scripts/ci/ppu_upstream_reuse.py"
-SUITE = Path("tests/v1/core/prefix_cache")
 
 
-def run_reuse(root, blacklist=None):
-    (root / "blacklist.json").write_text(json.dumps(blacklist or {}))
+def write_file(root, path, contents):
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(contents, encoding="utf-8")
+
+
+def run_reuse(root, modules, selected="", part=1, parts=1):
+    for name, files in modules.items():
+        write_file(root, f"modules/{name}.txt", "\n".join(files) + "\n")
     return subprocess.run(
         [
             sys.executable,
             str(RUNNER),
-            "--blacklist",
-            "blacklist.json",
-            "--junit-xml",
-            "pytest.xml",
+            "--modules-dir",
+            "modules",
+            "--module",
+            selected,
+            "--part",
+            str(part),
+            "--parts",
+            str(parts),
+            "--results-dir",
+            "results",
         ],
         cwd=root,
         env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
@@ -31,82 +43,123 @@ def run_reuse(root, blacklist=None):
     )
 
 
-def test_reuse_discovers_new_and_renamed_tests_and_excludes_only_exact_paths(tmp_path):
-    suite = tmp_path / SUITE
-    subset = suite / "nested"
-    subset.mkdir(parents=True)
-    (tmp_path / "tests/__init__.py").touch()
-    (tmp_path / "tests/helper.py").write_text("CONTENTS = 42\n")
-    (tmp_path / "tests/test_outside.py").write_text("raise RuntimeError('outside')\n")
-    (suite / "test_original.py").write_text(
-        "from tests.helper import CONTENTS\n"
-        "import pytest\n"
-        "@pytest.mark.parametrize('value', [41, 42])\n"
-        "def test_contents(value):\n"
-        "    assert value <= CONTENTS\n"
+def read_results(root):
+    return json.loads((root / "results/report.json").read_text())["results"]
+
+
+def test_diagnostic_partition_allocates_whole_files(tmp_path):
+    paths = [f"tests/test_kv_{index}.py" for index in range(5)]
+    for path in paths:
+        write_file(tmp_path, path, "def test_ok():\n    pass\n")
+    result = run_reuse(
+        tmp_path, {"kv_cache": paths}, selected="kv_cache", part=2, parts=3
     )
-    excluded = suite / "test_limit.py"
-    excluded.write_text("raise RuntimeError('known import failure')\n")
-    (subset / excluded.name).write_text("def test_same_basename():\n    pass\n")
-    entry = {str(SUITE / excluded.name): {"reason": "Known limit", "evidence": "run"}}
-
-    result = run_reuse(tmp_path, entry)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "3 passed" in result.stdout
-    assert "Known limit (run)" in result.stdout
-    assert {
-        case.get("file")
-        for case in ElementTree.parse(tmp_path / "pytest.xml").iter("testcase")
-    } == {
-        str(SUITE / "test_original.py"),
-        str(SUITE / "nested/test_limit.py"),
-    }
+    assert list(read_results(tmp_path)) == paths[1::3]
 
-    excluded.rename(suite / "test_renamed.py")
-    (suite / "added_test.py").write_text("def test_new_file():\n    pass\n")
-    result = run_reuse(tmp_path, entry)
-    assert result.returncode != 0
-    assert f"Upstream blacklist path absent: {SUITE}/test_limit.py" in result.stdout
-    assert "test_renamed.py" in result.stdout
-    assert "4 passed" in result.stdout
+
+def test_runs_entire_selected_files_and_shared_fixtures(tmp_path):
+    kv = "tests/worker/test_kv.py"
+    other = "tests/elsewhere/test_prefix.py"
+    write_file(tmp_path, "tests/__init__.py", "")
+    write_file(tmp_path, "tests/helper.py", "CONTENTS = 42\n")
+    write_file(tmp_path, "tests/test_outside.py", "raise RuntimeError('outside')\n")
+    write_file(
+        tmp_path,
+        kv,
+        "import pytest\nfrom tests.helper import CONTENTS\n"
+        "@pytest.mark.parametrize('value', [41, 42])\n"
+        "def test_contents(value):\n    assert value <= CONTENTS\n"
+        "def test_other():\n    assert CONTENTS == 42\n",
+    )
+    write_file(tmp_path, other, "def test_prefix():\n    pass\n")
+    modules = {"kv_cache": [kv], "prefix_cache": [other]}
+
+    selected = run_reuse(tmp_path, modules, selected="kv_cache")
+    assert selected.returncode == 0, selected.stdout + selected.stderr
+    results = read_results(tmp_path)
+    assert set(results) == {kv}
+    assert results[kv]["passed"] == 3
+    assert (
+        len(list(ElementTree.parse(tmp_path / "results/pytest.xml").iter("testcase")))
+        == 3
+    )
+
+    normal = run_reuse(tmp_path, modules)
+    assert normal.returncode == 0, normal.stdout + normal.stderr
+    assert {
+        path: result["passed"] for path, result in read_results(tmp_path).items()
+    } == {kv: 3, other: 1}
+
+
+def test_diagnostic_keeps_running_after_collection_error_and_crash(tmp_path):
+    modules = {
+        "kv_cache": [
+            "tests/test_collection.py",
+            "tests/test_crash.py",
+            "tests/test_pass.py",
+            "tests/test_missing.py",
+            "tests/test_skip.py",
+        ]
+    }
+    write_file(
+        tmp_path, "tests/test_collection.py", "raise ImportError('missing fixture')\n"
+    )
+    write_file(
+        tmp_path,
+        "tests/test_crash.py",
+        "import os, signal\ndef test_crash():\n    os.kill(os.getpid(), signal.SIGKILL)\n",
+    )
+    write_file(tmp_path, "tests/test_pass.py", "def test_ok():\n    pass\n")
+    write_file(
+        tmp_path,
+        "tests/test_skip.py",
+        "import pytest\npytest.skip('platform requirement', allow_module_level=True)\n",
+    )
+    result = run_reuse(tmp_path, modules, selected="kv_cache")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert {
+        path: result["status"] for path, result in read_results(tmp_path).items()
+    } == {
+        "tests/test_collection.py": "error",
+        "tests/test_crash.py": "crash",
+        "tests/test_pass.py": "passed",
+        "tests/test_missing.py": "missing",
+        "tests/test_skip.py": "skipped",
+    }
 
 
 @pytest.mark.parametrize(
-    ("contents", "message"),
+    "contents",
     [
-        ("def test_failure():\n    assert False\n", "1 failed"),
-        ("", "no tests ran"),
-        (
-            "import pytest\n@pytest.mark.skip\ndef test_skip():\n    pass\n",
-            "did not pass any tests",
-        ),
-        (
-            "import pytest\n@pytest.mark.xfail\ndef test_xpass():\n    pass\n",
-            "did not pass any tests",
-        ),
+        "",
+        "def test_fail():\n    assert False\n",
+        "import pytest\n@pytest.mark.skip\ndef test_skipped():\n    pass\n",
+        "import pytest\n@pytest.mark.xfail\ndef test_unexpected_pass():\n    pass\n",
     ],
 )
-def test_reuse_fails_without_effective_pass(tmp_path, contents, message):
-    suite = tmp_path / SUITE
-    suite.mkdir(parents=True)
-    (suite / "test_sample.py").write_text(contents)
-    result = run_reuse(tmp_path)
-    assert result.returncode != 0
-    assert message in result.stdout
-    assert (tmp_path / "pytest.xml").is_file()
+def test_does_not_pass_a_module_without_an_effective_pass(tmp_path, contents):
+    write_file(tmp_path, "tests/test_kv.py", contents)
+    write_file(tmp_path, "tests/test_prefix.py", "def test_prefix():\n    pass\n")
+    module_lists = {
+        "kv_cache": ["tests/test_kv.py"],
+        "prefix_cache": ["tests/test_prefix.py"],
+    }
+    result = run_reuse(tmp_path, module_lists)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "module kv_cache did not pass any tests" in result.stdout
 
 
-def test_reuse_requires_suite_and_valid_blacklist(tmp_path):
-    result = run_reuse(tmp_path)
-    assert result.returncode != 0
-    assert "Missing upstream test directory" in result.stderr
-
-    (tmp_path / SUITE).mkdir(parents=True)
-    entry = {"reason": "Known limit", "evidence": "run"}
-    result = run_reuse(tmp_path, {str(SUITE / "../test_outside.py"): entry})
-    assert result.returncode != 0
-    assert "Blacklist path must name a Python file" in result.stderr
-
-    result = run_reuse(tmp_path, {str(SUITE / "test_sample.py"): {"reason": "limit"}})
-    assert result.returncode != 0
-    assert "needs a reason and evidence" in result.stderr
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/tests/test_kv.py",
+        "tests/../test_kv.py",
+        "tests/test_kv.py::test_skip_a_variant",
+        "tests/helper.py",
+    ],
+)
+def test_module_paths_must_be_relative_whole_test_files(tmp_path, path):
+    result = run_reuse(tmp_path, {"kv_cache": [path]})
+    assert result.returncode == 2
+    assert "Expected an upstream pytest file" in result.stderr

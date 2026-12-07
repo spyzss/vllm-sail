@@ -27,6 +27,14 @@ on:
         description: Disable container networking for upstream reuse diagnostics
         type: boolean
         default: false
+      reuse_module:
+        description: Upstream reuse module name from tests/upstream_reuse/modules
+        type: string
+        default: ""
+      reuse_parallel:
+        description: Run a selected connected reuse module across three single-card jobs
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,6 +87,8 @@ jobs:
       pr_mode: false
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
+      reuse_module: ${{ inputs.reuse_module }}
+      reuse_parallel: ${{ inputs.reuse_parallel }}
 
   prepare-reuse-deps:
     name: Stage offline reuse dependencies
@@ -167,6 +177,7 @@ jobs:
           PPU_CI_DEVICE_COUNT: "1"
           PPU_CI_REQUIRE_PR_ARTIFACT: "false"
           PPU_CI_REUSE_OFFLINE: "true"
+          PPU_CI_REUSE_MODULE: ${{ inputs.reuse_module }}
         run: bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" upstream-reuse
       - uses: actions/upload-artifact@v4
         if: always() && steps.workspace.outcome == 'success'

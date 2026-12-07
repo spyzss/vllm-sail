@@ -19,7 +19,7 @@ MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
-UPSTREAM_REUSE_BLACKLIST = "tests/upstream_reuse/blacklist.json"
+REUSE_LIST = re.compile(r"tests/upstream_reuse/modules/[a-z][a-z0-9_]*\.txt")
 REUSE_RUNNERS = "scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_upstream_reuse.py"
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
@@ -610,11 +610,10 @@ class Controller:
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
-            and paths == [UPSTREAM_REUSE_BLACKLIST]
+            and all(map(REUSE_LIST.fullmatch, paths))
             and best_effort(
                 lambda: (
-                    self.tree_entries(h)[UPSTREAM_REUSE_BLACKLIST][:2]
-                    == ("100644", "blob")
+                    all(self.tree_entries(h)[path][0] == "100644" for path in paths)
                     and all(
                         self.tree_entries(h)[path]
                         == self.tree_entries(self.env["GITHUB_SHA"])[path]

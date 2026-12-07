@@ -122,8 +122,8 @@ jointly cover the UT directory. CPU tests still run when non-impacting changes
 skip the PPU stages, and also support main/master pushes and manual dispatch.
 
 For PRs targeting the default branch, a change confined to the upstream reuse
-blacklist runs only the single-card M890 reuse lane with verified wheels. This
-requires a complete diff, a regular blacklist file and runner files that match
+module lists runs only the single-card M890 reuse lane with verified wheels.
+This requires a complete diff, regular module lists and runner files that match
 the default-branch executor. Other changes follow the regular CI selection.
 `ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
 

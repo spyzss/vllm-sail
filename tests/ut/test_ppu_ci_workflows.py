@@ -716,6 +716,8 @@ def test_debug_structure():
         "target",
         "models",
         "reuse_offline",
+        "reuse_module",
+        "reuse_parallel",
     }
     assert inputs["build_run_id"]["type"] == "string"
     assert inputs["build_run_id"]["required"] is True
@@ -734,6 +736,8 @@ def test_debug_structure():
     assert inputs["models"]["default"] == "qwen3.8-27b-m890p"
     assert inputs["reuse_offline"]["type"] == "boolean"
     assert inputs["reuse_offline"]["default"] is False
+    assert inputs["reuse_module"]["default"] == ""
+    assert inputs["reuse_parallel"]["default"] is False
     assert "concurrency" not in config
     jobs = config["jobs"]
     expected_jobs = {
@@ -755,7 +759,10 @@ def test_debug_structure():
         "upstream-reuse": (
             "inputs.target == 'upstream-reuse' && !inputs.reuse_offline",
             "_ppu-upstream-reuse.yaml",
-            {},
+            {
+                "reuse_module": "${{ inputs.reuse_module }}",
+                "reuse_parallel": "${{ inputs.reuse_parallel }}",
+            },
         ),
     }
     assert set(jobs) == set(expected_jobs) | {
@@ -3770,12 +3777,17 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "pr_head_sha",
         "build_run_id",
         "wheel_source_sha",
+        "reuse_module",
+        "reuse_parallel",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    assert "strategy" not in job
+    assert job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["matrix"]["part"] == (
+        "${{ fromJSON(inputs.reuse_parallel && inputs.reuse_module != '' && '[1,2,3]' || '[0]') }}"
+    )
     assert "GIT_CONFIG_GLOBAL" not in job["steps"][0]["run"]
     assert "mktemp" in job["steps"][0]["run"]
     upstream = checkouts(job)[2]
@@ -3805,6 +3817,9 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}"
     )
     assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
+    assert runtime["env"]["PPU_CI_REUSE_MODULE"] == "${{ inputs.reuse_module }}"
+    assert runtime["env"]["PPU_CI_REUSE_PART"] == "${{ matrix.part || 1 }}"
+    assert runtime["env"]["PPU_CI_REUSE_PARTS"] == "${{ matrix.part && 3 || 1 }}"
     assert not any("TOKEN" in key or "IMAGE" in key for key in runtime["env"])
     download = next(
         s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4"
@@ -3996,7 +4011,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert 'cd "${WORK_DIR}"' in text
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
     assert 'python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py"' in text
-    assert '--junit-xml "${REUSE_RESULTS_DIR}/pytest.xml"' in text
+    assert '--results-dir "${REUSE_RESULTS_DIR}"' in text
 
 
 @pytest.mark.parametrize(
@@ -5628,7 +5643,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
                     "scripts/ci/ppu_ci_deps.sh",
                     "scripts/ci/ppu_image_stack.py",
                     "scripts/ci/ppu_wheel_manifest.py",
-                    "tests/upstream_reuse/blacklist.json",
+                    "tests/upstream_reuse/modules/",
                 ]
             )
         assert trusted_checkout["with"]["sparse-checkout"].splitlines() == trusted_files
@@ -5667,7 +5682,13 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["source_dir"] == "/workspace/staged"
         assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert int(with_cfg["timeout_minutes"]) > 0
-        assert int(with_cfg["execution_timeout_minutes"]) > 0
+        if mode == "upstream-reuse":
+            assert (
+                with_cfg["execution_timeout_minutes"]
+                == "${{ inputs.reuse_module != '' && 110 || 70 }}"
+            )
+        else:
+            assert int(with_cfg["execution_timeout_minutes"]) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
@@ -5742,6 +5763,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
                 "reuse/runtime-identity.json": b"{}\n",
                 "reuse/pytest.log": b"1 passed\n",
                 "reuse/pytest.xml": b"<testsuite/>\n",
+                "reuse/report.json": b"{}\n",
                 "reuse/environment.log": b"ok\n",
             },
             {

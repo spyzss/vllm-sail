@@ -280,6 +280,7 @@ case "${mode}" in
             --mount "type=bind,source=${upstream_dir},target=/upstream,readonly"
             --env VLLM_SOURCE_ROOT=/upstream
             --env REUSE_RESULTS_DIR=/artifacts/reuse
+            --env "PPU_CI_REUSE_MODULE=${PPU_CI_REUSE_MODULE:-}"
             --env TESTED_SAIL_COMMIT="${PPU_CI_SOURCE_SHA}"
             --env VLLM_USE_RUST_FRONTEND=0
             --env VLLM_USE_RUST_BENCH=0

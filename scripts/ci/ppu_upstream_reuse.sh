@@ -124,6 +124,8 @@ PY
 cp -a "${VLLM_SOURCE_ROOT}/tests" "${WORK_DIR}/tests"
 cp "${VLLM_SOURCE_ROOT}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
 python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py" \
-    --blacklist "${REUSE_BLACKLIST:-${ROOT_DIR}/tests/upstream_reuse/blacklist.json}" \
-    --junit-xml "${REUSE_RESULTS_DIR}/pytest.xml" \
+    --modules-dir "${REUSE_MODULES_DIR:-${ROOT_DIR}/tests/upstream_reuse/modules}" \
+    --module "${PPU_CI_REUSE_MODULE:-}" \
+    --part "${PPU_CI_REUSE_PART:-1}" --parts "${PPU_CI_REUSE_PARTS:-1}" \
+    --results-dir "${REUSE_RESULTS_DIR}" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"
