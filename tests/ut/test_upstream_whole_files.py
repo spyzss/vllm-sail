@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from tests.upstream_reuse._reuse_harness import UpstreamRunner
 from tests.upstream_reuse.offline.run import (
     assigned_modules,
     counts_from_events,
+    main,
     repository_test_view,
     run_module,
 )
@@ -74,6 +76,54 @@ def test_partial_reports_flag_missing_variants_and_ignore_unselected_ones(tmp_pa
     assert counts["missing"] == sorted([second, other])
     assert counts["unexpected"] == []
     assert counts["collection_issues"] == 2
+
+
+def test_connected_shard_keeps_a_flat_report_and_separate_pytest_details(
+    tmp_path, monkeypatch
+):
+    manifest = (
+        Path(__file__).resolve().parents[1] / "upstream_reuse/offline/whole_files.json"
+    )
+    data = json.loads(manifest.read_text())
+    module = data["modules"][0]
+    source = tmp_path / "upstream"
+    (source / module).parent.mkdir(parents=True)
+    (source / module).write_text("def test_case(): pass\n")
+    (source / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--optional', action='store_true')\n"
+    )
+    results = tmp_path / "artifacts" / "reuse"
+    results.mkdir(parents=True)
+    details = tmp_path / "details"
+    monkeypatch.setenv("VLLM_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("REUSE_RESULTS_DIR", str(results))
+    monkeypatch.setenv("REUSE_CANDIDATE_FILES", module)
+    monkeypatch.setenv("EXPECTED_VLLM_COMMIT", data["upstream_sha"])
+    monkeypatch.setenv("TESTED_SAIL_COMMIT", "a" * 40)
+    monkeypatch.setenv("EXPECTED_SAIL_COMMIT", "b" * 40)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run",
+            "--scope",
+            "whole",
+            "--shard",
+            "1",
+            "--shards",
+            "1",
+            "--details-dir",
+            str(details),
+        ],
+    )
+    assert main() == 0
+    report = json.loads((results / "extended-report.json").read_text())
+    assert list(results.iterdir()) == [results / "extended-report.json"]
+    assert report["modules"] == [module]
+    assert report["scope"] == "whole" and report["shard"] == 1
+    assert report["results"][0]["collected"] == report["results"][0]["passed"] == 1
+    assert (details / "0" / "events.jsonl").is_file()
 
 
 def test_offline_view_exposes_pinned_repository_inputs_without_source_package(tmp_path):

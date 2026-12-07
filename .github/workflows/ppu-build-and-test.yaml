@@ -93,6 +93,7 @@ jobs:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
       upstream_reuse: ${{ steps.reuse.outputs.supported }}
+      extended_upstream_reuse: ${{ steps.reuse.outputs.extended_supported }}
       recipe_sanity: ${{ steps.recipe.outputs.supported }}
       recipe_matrix: ${{ steps.recipe_matrix.outputs.recipe_matrix }}
       recipe_allow_empty: ${{ steps.recipe_matrix.outputs.allow_empty }}
@@ -153,9 +154,7 @@ jobs:
           test -n "$runtime_image"
           printf 'runtime_image=%s\n' "$runtime_image" >> "$GITHUB_OUTPUT"
 
-      # Release branches cut before the M890 reuse lane do not ship its entry
-      # script, so their PRs skip the lane instead of failing on an unknown mode.
-      - name: Detect the upstream reuse entry script
+      - name: Detect upstream reuse support
         id: reuse
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
@@ -164,6 +163,12 @@ jobs:
             echo supported=true >> "$GITHUB_OUTPUT"
           else
             echo supported=false >> "$GITHUB_OUTPUT"
+          fi
+          # Older sources can support strict reuse without the extended runner.
+          if [[ -d "${SOURCE_DIR}/tests/upstream_reuse/offline" ]]; then
+            echo extended_supported=true >> "$GITHUB_OUTPUT"
+          else
+            echo extended_supported=false >> "$GITHUB_OUTPUT"
           fi
 
       - name: Detect Recipe Fast Sanity support
@@ -416,6 +421,7 @@ jobs:
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
+      run_extended: ${{ needs.runtime-image.outputs.extended_upstream_reuse == 'true' }}
 
   gate:
     name: PPU CI gate

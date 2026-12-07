@@ -423,6 +423,7 @@ def test_pr_pipeline_structure():
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {
         "upstream_reuse": "${{ steps.reuse.outputs.supported }}",
+        "extended_upstream_reuse": "${{ steps.reuse.outputs.extended_supported }}",
         "recipe_sanity": "${{ steps.recipe.outputs.supported }}",
         "recipe_matrix": "${{ steps.recipe_matrix.outputs.recipe_matrix }}",
         "recipe_allow_empty": "${{ steps.recipe_matrix.outputs.allow_empty }}",
@@ -493,6 +494,10 @@ def test_pr_pipeline_structure():
                     "recipe_matrix": "${{ needs.runtime-image.outputs.recipe_matrix || '' }}",
                     "ready_epoch": "${{ needs.build.outputs.ready_epoch || needs.runtime-image.outputs.ready_epoch || '' }}",
                 }
+            )
+        if job_id == "upstream-reuse":
+            expected_with["run_extended"] = (
+                "${{ needs.runtime-image.outputs.extended_upstream_reuse == 'true' }}"
             )
         assert job["with"] == expected_with
     # kernel-perf is no longer in the gate; it lives in kernel-perf-label.yaml
@@ -1352,7 +1357,7 @@ def expression(value, context):
     """Evaluate only the Boolean/context subset used by these workflow guards."""
     value = value.removeprefix("${{").removesuffix("}}").strip()
     value = re.sub(
-        r"\b(?:inputs|github|needs|steps|vars)(?:\.[\w*-]+)+",
+        r"\b(?:inputs|github|needs|steps|vars|matrix)(?:\.[\w*-]+)+",
         lambda match: repr(context.get(match[0])),
         value,
     )
@@ -1379,6 +1384,7 @@ def expression(value, context):
             "__builtins__": {},
             "contains_value": contains_value,
             "format": str.format,
+            "fromJSON": json.loads,
             "startsWith": starts_with,
         },
         {},
@@ -1515,9 +1521,11 @@ def test_gate_executes_fail_closed_truth_table(
     assert passed is expected
 
 
-@pytest.mark.parametrize("present", [True, False])
-def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
-    build_jobs, tmp_path, present
+@pytest.mark.parametrize(
+    ("strict", "extended"), [(False, False), (True, False), (True, True)]
+)
+def test_runtime_preflight_detects_strict_and_extended_upstream_reuse(
+    build_jobs, tmp_path, strict, extended
 ):
     step = next(
         step
@@ -1525,9 +1533,11 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
         if step.get("id") == "reuse"
     )
     assert step["env"] == {"SOURCE_DIR": "${{ steps.workspace.outputs.source }}"}
-    if present:
+    if strict:
         (tmp_path / "scripts/ci").mkdir(parents=True)
         (tmp_path / "scripts/ci/ppu_upstream_reuse.sh").write_text("")
+    if extended:
+        (tmp_path / "tests/upstream_reuse/offline").mkdir(parents=True)
     output = tmp_path / "github-output"
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
@@ -1536,7 +1546,10 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    assert output.read_text() == f"supported={str(present).lower()}\n"
+    assert output.read_text().splitlines() == [
+        f"supported={str(strict).lower()}",
+        f"extended_supported={str(extended).lower()}",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3681,7 +3694,11 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
         or 'ppu_runtime_container.sh" upstream-reuse' in text
         or 'ppu_k8s_pod_entrypoint.sh" upstream-reuse' in text
     }
-    assert runners == {"_ppu-upstream-reuse.yaml", "ppu-debug.yaml"}
+    assert runners == {
+        "_ppu-upstream-reuse.yaml",
+        "ppu-build-and-test.yaml",
+        "ppu-debug.yaml",
+    }
 
 
 def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
@@ -3692,12 +3709,14 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "pr_head_sha",
         "build_run_id",
         "wheel_source_sha",
+        "run_extended",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    assert "strategy" not in job
+    assert job["strategy"]["max-parallel"] == 4
+    assert job["strategy"]["fail-fast"] is False
     assert "GIT_CONFIG_GLOBAL" not in job["steps"][0]["run"]
     assert "mktemp" in job["steps"][0]["run"]
     upstream = checkouts(job)[2]
@@ -3739,12 +3758,50 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     assert upload["if"] == "always()"
     assert upload["uses"] == "actions/upload-artifact@v4"
     assert "github.run_attempt" in upload["with"]["name"]
+    assert "steps.runtime.outputs.shard_suffix" in upload["with"]["name"]
     jobs = workflow("ppu-build-and-test.yaml")["jobs"]
     runtime_ok = "needs.runtime-image.result == 'success' &&"
     assert jobs["upstream-reuse"]["if"] == jobs["pin-unit-tests"]["if"].replace(
         runtime_ok,
         runtime_ok + " needs.runtime-image.outputs.upstream_reuse == 'true' &&",
     )
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_regular_pr_ci_schedules_the_expected_upstream_reuse_shards(
+    build_jobs, extended
+):
+    with_inputs = build_jobs["upstream-reuse"]["with"]
+    run_extended = expression(
+        with_inputs["run_extended"],
+        {"needs.runtime-image.outputs.extended_upstream_reuse": str(extended).lower()},
+    )
+    assert "upstream-reuse" in build_jobs["gate"]["needs"]
+    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
+    matrix = {
+        key: expression(value, {"inputs.run_extended": run_extended})
+        for key, value in job["strategy"]["matrix"].items()
+    }
+    cases = list(itertools.product(matrix["scope"], matrix["shard"]))
+    for row in matrix["include"]:
+        assert row["scope"] not in matrix["scope"]
+        cases.append((row["scope"], row["shard"]))
+    expected = [("strict", 0)]
+    if extended:
+        expected += list(itertools.product(("whole", "partial"), range(1, 25)))
+    assert sorted(cases) == sorted(expected)
+    runtime = next(
+        s for s in job["steps"] if s.get("uses") == EXPECTED_CLUSTER_RUN_USES
+    )
+    assert "REUSE_VERIFY_OFFLINE" not in runtime["env"]
+    for scope, shard in cases:
+        context = {"matrix.scope": scope, "matrix.shard": shard}
+        env = runtime["env"]
+        assert expression(env["REUSE_SCOPE"], context) == (scope if shard else "")
+        assert expression(env["REUSE_CANDIDATE_SHARD"], context) == (shard or "")
+        assert expression(env["REUSE_CANDIDATE_SHARDS"], context) == (
+            24 if shard else ""
+        )
 
 
 @pytest.mark.parametrize(
@@ -3869,9 +3926,14 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
         "--network=none" if offline else "--network=host"
     ]
     if offline:
-        assert {"REUSE_SCOPE=all", "PIP_NO_INDEX=1", "HF_DATASETS_OFFLINE=1"} <= set(
-            args
-        )
+        assert {
+            "REUSE_SCOPE=all",
+            "REUSE_VERIFY_OFFLINE=1",
+            "PIP_NO_INDEX=1",
+            "HF_DATASETS_OFFLINE=1",
+        } <= set(args)
+    else:
+        assert "REUSE_VERIFY_OFFLINE=1" not in args
     assert "REUSE_CHECKPOINT_ROOT=" + str(checkpoint_root) in args
     assert "TESTED_SAIL_COMMIT=" + "a" * 40 in args
     assert "EXPECTED_SAIL_COMMIT=" + "e" * 40 in args
@@ -5425,7 +5487,13 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["source_dir"] == "/workspace/staged"
         assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert int(with_cfg["timeout_minutes"]) > 0
-        assert int(with_cfg["execution_timeout_minutes"]) > 0
+        for shard in (0, 1):
+            assert (
+                expression(
+                    str(with_cfg["execution_timeout_minutes"]), {"matrix.shard": shard}
+                )
+                > 0
+            )
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
@@ -5574,7 +5642,12 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
             f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
         ]
 
-    def _run_case(case_name: str, monitor_lines: list[str], outcome: str = "success"):
+    def _run_case(
+        case_name: str,
+        monitor_lines: list[str],
+        outcome: str = "success",
+        extra_env: dict[str, str] | None = None,
+    ):
         case_dir = tmp_path / case_name
         art_dir = case_dir / "artifacts"
         log_dir = case_dir / "logs"
@@ -5592,6 +5665,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
                 "JOB_NAME": "job-1",
                 "PPU_CI_ARTIFACT_DIR": str(art_dir),
                 "WORKER_OUTCOME": outcome,
+                **(extra_env or {}),
             },
             capture_output=True,
             text=True,
@@ -5607,6 +5681,31 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         assert p.is_file() and not p.is_symlink()
         assert p.read_bytes() == content
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
+
+    if wf_file == "_ppu-upstream-reuse.yaml":
+        env = {"EXPECTED_SCOPE": "whole", "EXPECTED_SHARD": "1"}
+        missing, _ = _run_case("extended_missing", valid_lines, extra_env=env)
+        assert "reuse/extended-report.json" in missing.stderr
+        module_path = "tests/test_example.py"
+        report = {
+            "scope": "whole",
+            "shard": 1,
+            "modules": [module_path],
+            "results": [
+                {"module": module_path, "status": "passed", "collected": 1, "passed": 1}
+            ],
+        }
+        _, extended_lines = _encode_tar(
+            {**valid_files, "reuse/extended-report.json": json.dumps(report).encode()}
+        )
+        accepted, _ = _run_case("extended", extended_lines, extra_env=env)
+        assert accepted.returncode == 0, accepted.stderr
+        wrong_shard, _ = _run_case(
+            "extended_wrong_shard",
+            extended_lines,
+            extra_env={**env, "EXPECTED_SHARD": "2"},
+        )
+        assert "Incomplete or mismatched extended reuse report" in wrong_shard.stderr
 
     # 2. Missing bundle fails closed on success, allowed on worker failure.
     res_missing, art_missing = _run_case("missing_ok", ["[worker-0] hello"], "success")

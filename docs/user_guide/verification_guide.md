@@ -205,7 +205,12 @@ local CPU run nor a deferred device establishes M890 or 810E correctness.
 Sources without `scripts/ci/ppu_upstream_reuse.sh`, such as release branches
 cut before this lane, skip M890 reuse and the PPU CI gate accepts that skip.
 
-### Run the extended offline reuse suite
+### Extended reuse in PR CI
+
+For sources that include the extended manifests, the PPU upstream reuse check
+runs strict reuse and both extended selections on the K8s PPU cluster. Each
+extended selection uses 24 single-card M890 shards, with up to four jobs running
+at once. A failing shard fails the upstream reuse check.
 
 In GitHub Actions, open **PPU debug** and choose **Run workflow**. Select the
 branch to test, set `target` to `upstream-reuse`, and enter the wheel build's

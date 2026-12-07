@@ -229,6 +229,7 @@ def main():
     parser.add_argument("--scope", required=True, choices=("whole", "partial", "all"))
     parser.add_argument("--shard", required=True, type=int)
     parser.add_argument("--shards", required=True, type=int)
+    parser.add_argument("--details-dir", type=Path)
     args = parser.parse_args()
     modules = assigned_modules(
         os.environ["EXPECTED_VLLM_COMMIT"],
@@ -237,40 +238,44 @@ def main():
         os.environ.get("REUSE_CANDIDATE_FILES", ""),
         args.scope,
     )
-    output = Path(os.environ["REUSE_RESULTS_DIR"]) / "offline"
+    reports = Path(os.environ["REUSE_RESULTS_DIR"])
+    output = args.details_dir or reports / "offline"
     output.mkdir()
-    (output / "plan.json").write_text(
-        json.dumps(
-            {
-                "shard": args.shard,
-                "shards": args.shards,
-                "scope": args.scope,
-                "modules": list(modules),
-                "timeout_seconds": MODULE_TIMEOUT,
-                "upstream_sha": os.environ["EXPECTED_VLLM_COMMIT"],
-                "sail_sha": os.environ["TESTED_SAIL_COMMIT"],
-                "wheel_sha": os.environ["EXPECTED_SAIL_COMMIT"],
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    plan = {
+        "shard": args.shard,
+        "shards": args.shards,
+        "scope": args.scope,
+        "modules": list(modules),
+        "timeout_seconds": MODULE_TIMEOUT,
+        "upstream_sha": os.environ["EXPECTED_VLLM_COMMIT"],
+        "sail_sha": os.environ["TESTED_SAIL_COMMIT"],
+        "wheel_sha": os.environ["EXPECTED_SAIL_COMMIT"],
+    }
+    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     runner = UpstreamRunner(Path(os.environ["VLLM_SOURCE_ROOT"]), strict=True)
-    failures = 0
+    results = []
     try:
         view = repository_test_view(runner)
         with (output / "results.jsonl").open("w", encoding="utf-8") as summary:
             for index, (module, selection) in enumerate(modules.items()):
-                result = run_module(view, module, output / str(index), selection)
-                summary.write(
-                    json.dumps({"module": module, "artifact": index, **result}) + "\n"
-                )
+                details = output / str(index)
+                result = run_module(view, module, details, selection)
+                row = {"module": module, "artifact": index, **result}
+                results.append(row)
+                summary.write(json.dumps(row) + "\n")
                 summary.flush()
                 print(f"{module} {result}", flush=True)
-                failures += result["status"] != "passed"
+                if args.details_dir and result["status"] != "passed":
+                    with (details / "pytest.log").open("rb") as log:
+                        size = log.seek(0, os.SEEK_END)
+                        log.seek(max(0, size - 8192))
+                        print(log.read().decode(errors="replace"), flush=True)
     finally:
         runner.close()
-    return int(bool(failures))
+    (reports / "extended-report.json").write_text(
+        json.dumps({**plan, "results": results}, indent=2) + "\n"
+    )
+    return int(any(result["status"] != "passed" for result in results))
 
 
 if __name__ == "__main__":

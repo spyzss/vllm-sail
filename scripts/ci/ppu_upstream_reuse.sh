@@ -52,14 +52,14 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if [[ -n "${REUSE_CANDIDATE_SHARD:-}" ]]; then
+if [[ "${REUSE_VERIFY_OFFLINE:-0}" == 1 ]]; then
     export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
     python "${ROOT_DIR}/tests/upstream_reuse/offline/verify_network.py" \
         "${REUSE_RESULTS_DIR}/offline-network.json"
 fi
 python -m pip install --no-index --no-deps --force-reinstall \
     "${WHEELS_DIR}"/vllm/*.whl "${WHEELS_DIR}"/vllm-sail/*.whl
-if [[ -n "${REUSE_CANDIDATE_SHARD:-}" ]]; then
+if [[ "${REUSE_VERIFY_OFFLINE:-0}" == 1 ]]; then
     python -m pip install --no-index --no-deps --force-reinstall --require-hashes \
         --find-links "${WHEELS_DIR}/test-deps" -r "${ROOT_DIR}/tests/upstream_reuse/offline/requirements.txt"
 fi
@@ -118,7 +118,7 @@ identity = {
     "imports": paths,
     "810e": "skipped: runner unavailable",
 }
-if os.environ.get("REUSE_CANDIDATE_SHARD"):
+if os.environ.get("REUSE_VERIFY_OFFLINE") == "1":
     proof = json.loads((Path(os.environ["REUSE_RESULTS_DIR"]) / "offline-network.json").read_text())
     identity["network_interfaces"] = proof["active"]
 print(json.dumps(identity, sort_keys=True))
@@ -131,9 +131,16 @@ cp -a "${ROOT_DIR}/tests" "${WORK_DIR}/tests"
 cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
 if [[ -n "${REUSE_CANDIDATE_SHARD:-}" ]]; then
     : "${REUSE_CANDIDATE_SHARDS:?Candidate shards require a positive shard count}"
-    python -m tests.upstream_reuse.offline.run \
-        --scope "${REUSE_SCOPE:?Missing offline reuse scope}" \
+    args=(
+        --scope "${REUSE_SCOPE:?Missing reuse scope}"
         --shard "${REUSE_CANDIDATE_SHARD}" --shards "${REUSE_CANDIDATE_SHARDS}"
+    )
+    if [[ "${REUSE_VERIFY_OFFLINE:-0}" != 1 ]]; then
+        # The K8s collector accepts flat reports under the reuse directory.
+        args+=(--details-dir "${WORK_DIR}/extended")
+    fi
+    python -m tests.upstream_reuse.offline.run "${args[@]}" \
+        2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"
     exit
 fi
 python -m pytest tests/upstream_reuse -q -rs -m upstream_source \
