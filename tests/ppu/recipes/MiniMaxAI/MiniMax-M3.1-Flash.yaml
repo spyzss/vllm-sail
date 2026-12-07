@@ -85,8 +85,6 @@ variants:
     extra_args:
       - --kv-cache-dtype
       - bfloat16
-      - --gpu-memory-utilization
-      - "0.95"
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
@@ -97,11 +95,13 @@ presets:
     select:
       features:
         spec_decoding: false
-    args:
-      - --gpu-memory-utilization
-      - "0.9"
-      - --max-num-batched-tokens
-      - "32768"
+    hardware_overrides:
+      zhenwu_m890:
+        args:
+          - --gpu-memory-utilization
+          - "0.9"
+          - --max-num-batched-tokens
+          - "32768"
   decode:
     remove_args:
       - --tensor-parallel-size
@@ -121,6 +121,11 @@ presets:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       VLLM_ENGINE_READY_TIMEOUT_S: "60000"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    variant_overrides:
+      w8a8_int8:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
   pd_prefill:
     topology:
       kind: pd_disagg
@@ -154,6 +159,9 @@ presets:
         kv_cache_dtype: fp8
     variant_overrides:
       w8a8_int8:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
         json_args:
           --speculative-config:
             kv_cache_dtype: bfloat16
@@ -189,6 +197,9 @@ presets:
         kv_cache_dtype: fp8
     variant_overrides:
       w8a8_int8:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
         json_args:
           --speculative-config:
             kv_cache_dtype: bfloat16
