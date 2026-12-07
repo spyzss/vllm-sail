@@ -121,13 +121,10 @@ the exact upstream source prepared. The two selections do not overlap and
 jointly cover the UT directory. CPU tests still run when non-impacting changes
 skip the PPU stages, and also support main/master pushes and manual dispatch.
 
-For PRs targeting the default branch, a complete diff limited to
-`tests/upstream_reuse/REUSE_MANIFEST.toml` and JSON fixtures under
-`tests/upstream_reuse/config_fixtures/` runs only the upstream reuse test lane.
-That lane checks the harness and runs strict upstream reuse on M890 with
-verified wheels. The PR head must use the same reuse launcher as the
-default-branch executor. A different or unverifiable launcher keeps the regular
-CI selection. A missing or incomplete diff uses the full PR CI path.
+For PRs targeting the default branch, a change confined to the upstream reuse
+blacklist runs only the single-card M890 reuse lane with verified wheels. This
+requires a complete diff, a regular blacklist file and runner files that match
+the default-branch executor. Other changes follow the regular CI selection.
 `ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
 
 Manually dispatch PPU ops tests (`ppu-ops-tests.yaml`) in GitHub Actions for

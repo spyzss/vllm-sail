@@ -54,9 +54,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 python -m pip install --no-index --no-deps --force-reinstall \
     "${WHEELS_DIR}"/vllm/*.whl "${WHEELS_DIR}"/vllm-sail/*.whl
+if [[ "${PPU_CI_REUSE_OFFLINE:-false}" == "true" ]]; then
+    python -m pip install --no-index --no-deps --require-hashes \
+        --find-links "${WHEELS_DIR}/test-deps" \
+        -r "${ROOT_DIR}/tests/upstream_reuse/debug-requirements.txt"
+fi
 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
     ppu_ci_install_wheel_dependency transformers '' --no-cache-dir \
-        'pytest==9.1.0' 'tblib==3.1.0' 'numba>=0.65'
+        'pytest==9.1.0' 'pytest-asyncio==1.4.0' 'tblib==3.1.0' 'numba>=0.65'
 python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output "${REUSE_RESULTS_DIR}/image-stack.json"
 
@@ -115,11 +120,10 @@ print(json.dumps(identity, sort_keys=True))
 )
 PY
 
-cp -a "${ROOT_DIR}/tests" "${WORK_DIR}/tests"
-cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
-# The harness tests also check the manifest and its offline config fixtures.
-python -m pytest tests/ut/test_upstream_reuse_harness.py -q
-python -m pytest tests/upstream_reuse -q -rs -m upstream_source \
-    --require-upstream-source --strict-upstream-reuse \
-    --upstream-reuse-target=890p --upstream-reuse-report-dir=/artifacts/reuse \
+# Keep upstream fixtures and configuration available without importing its source package.
+cp -a "${VLLM_SOURCE_ROOT}/tests" "${WORK_DIR}/tests"
+cp "${VLLM_SOURCE_ROOT}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
+python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py" \
+    --blacklist "${REUSE_BLACKLIST:-${ROOT_DIR}/tests/upstream_reuse/blacklist.json}" \
+    --junit-xml "${REUSE_RESULTS_DIR}/pytest.xml" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"

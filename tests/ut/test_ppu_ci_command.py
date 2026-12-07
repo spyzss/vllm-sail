@@ -1871,14 +1871,10 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
     [
         ".github/workflows/_ppu-upstream-reuse.yaml",
         "scripts/ci/ppu_upstream_reuse.sh",
+        "scripts/ci/ppu_upstream_reuse.py",
         "scripts/ci/ppu_runtime_container.sh",
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
-        "tests/upstream_reuse/REUSE_MANIFEST.toml",
-        "tests/upstream_reuse/conftest.py",
-        "tests/upstream_reuse/_reuse_harness.py",
-        "tests/upstream_reuse/test_reuse_direct.py",
-        "tests/upstream_reuse/test_reuse_adapted.py",
     ],
 )
 def test_reuse_acceptance_inputs_are_in_the_ci_equivalence_inventory(path):
@@ -1887,7 +1883,7 @@ def test_reuse_acceptance_inputs_are_in_the_ci_equivalence_inventory(path):
 
 @pytest.mark.parametrize(
     "path",
-    ["tests/upstream_reuse/new_dependencies.py", "tests/support/new_helper.py"],
+    ["tests/upstream_reuse/blacklist.json", "tests/support/new_helper.py"],
 )
 @pytest.mark.parametrize("deleted", [False, True])
 def test_new_or_deleted_reuse_inputs_block_old_successful_ci(
@@ -3273,7 +3269,7 @@ def test_validate_rejects_control_char_repo_path(github_output):
 
 
 @pytest.mark.parametrize(
-    "path", ["tests/ppu/README.md", "tests/upstream_reuse/REUSE_MANIFEST.toml"]
+    "path", ["tests/ppu/README.md", "tests/upstream_reuse/blacklist.json"]
 )
 def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     path, github_output
@@ -3318,15 +3314,16 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
 
 
 REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
+REUSE_RUNNER = "scripts/ci/ppu_upstream_reuse.py"
+REUSE_BLACKLIST = "tests/upstream_reuse/blacklist.json"
 
 
 @pytest.mark.parametrize(
     "extra_path,expected",
     [
         (None, "true"),
-        ("tests/upstream_reuse/config_fixtures/org/model/config.json", "true"),
-        ("tests/upstream_reuse/config_fixtures/helper.py", "false"),
-        ("tests/upstream_reuse/_reuse_harness.py", "false"),
+        ("tests/upstream_reuse/debug-requirements.txt", "false"),
+        (REUSE_RUNNER, "false"),
         ("tests/conftest.py", "false"),
         ("vllm_sail/platform.py", "false"),
         (".github/vllm-main-verified.commit", "false"),
@@ -3334,13 +3331,11 @@ REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
         (REUSE_LAUNCHER, "false"),
     ],
 )
-def test_validate_selects_upstream_reuse_only_for_case_data(
+def test_validate_selects_upstream_reuse_only_for_blacklist_changes(
     extra_path, expected, github_output
 ):
     control, gh, _ = executor_setup()
-    files = [
-        {"filename": "tests/upstream_reuse/REUSE_MANIFEST.toml", "status": "modified"}
-    ]
+    files = [{"filename": REUSE_BLACKLIST, "status": "modified"}]
     if extra_path:
         files.append({"filename": extra_path, "status": "modified"})
     gh.add(
@@ -3349,9 +3344,9 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
         {**PR, "base": {**PR["base"], "ref": "main"}, "changed_files": len(files)},
     )
     gh.page("/pulls/7/files", files)
-    launcher_tree = tree_payload([tree_entry(REUSE_LAUNCHER)])
-    add_tree(gh, SHA, launcher_tree)
-    add_tree(gh, ENV["GITHUB_SHA"], launcher_tree)
+    runner_entries = [tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_RUNNER)]
+    add_tree(gh, SHA, tree_payload([*runner_entries, tree_entry(REUSE_BLACKLIST)]))
+    add_tree(gh, ENV["GITHUB_SHA"], tree_payload(runner_entries))
     control.validate()
     outputs = dict(
         line.split("=", 1) for line in github_output.read_text().splitlines()
@@ -3364,9 +3359,23 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
     "candidate_tree",
     [
         pytest.param(
-            tree_payload([tree_entry(REUSE_LAUNCHER, oid=OLD)]), id="old-launcher"
+            tree_payload(
+                [
+                    tree_entry(REUSE_LAUNCHER, oid=OLD),
+                    tree_entry(REUSE_RUNNER),
+                    tree_entry(REUSE_BLACKLIST),
+                ]
+            ),
+            id="old-launcher",
         ),
-        pytest.param(tree_payload([]), id="missing-launcher"),
+        pytest.param(
+            tree_payload([tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_BLACKLIST)]),
+            id="missing-runner",
+        ),
+        pytest.param(
+            tree_payload([tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_RUNNER)]),
+            id="missing-blacklist",
+        ),
         pytest.param(http_error(503), id="tree-unavailable"),
     ],
 )
@@ -3379,13 +3388,17 @@ def test_validate_keeps_cpu_ut_when_reuse_launcher_cannot_be_verified(
         "/pulls/7/files",
         [
             {
-                "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+                "filename": REUSE_BLACKLIST,
                 "status": "modified",
             }
         ],
     )
     add_tree(gh, SHA, candidate_tree)
-    add_tree(gh, ENV["GITHUB_SHA"], tree_payload([tree_entry(REUSE_LAUNCHER)]))
+    add_tree(
+        gh,
+        ENV["GITHUB_SHA"],
+        tree_payload([tree_entry(REUSE_LAUNCHER), tree_entry(REUSE_RUNNER)]),
+    )
     control.validate()
     outputs = dict(
         line.split("=", 1) for line in github_output.read_text().splitlines()
@@ -3402,7 +3415,7 @@ def test_validate_keeps_other_ci_for_release_incomplete_or_mixed_scope(
 ):
     control, gh, _ = executor_setup()
     file = {
-        "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+        "filename": REUSE_BLACKLIST,
         "status": "modified",
     }
     if previous_filename:

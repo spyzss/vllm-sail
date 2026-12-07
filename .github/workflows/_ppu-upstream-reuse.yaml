@@ -97,12 +97,19 @@ jobs:
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
         run: test "$(git -c safe.directory="$SOURCE_DIR" -C "$SOURCE_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - name: Check out trusted K8s entrypoint
+      - name: Check out the upstream reuse runner
         uses: actions/checkout@v4
         with:
           github-server-url: https://github.com
           ref: ${{ github.sha }}
-          sparse-checkout: scripts/ci/ppu_k8s_pod_entrypoint.sh
+          sparse-checkout: |
+            scripts/ci/ppu_k8s_pod_entrypoint.sh
+            scripts/ci/ppu_upstream_reuse.sh
+            scripts/ci/ppu_upstream_reuse.py
+            scripts/ci/ppu_ci_deps.sh
+            scripts/ci/ppu_image_stack.py
+            scripts/ci/ppu_wheel_manifest.py
+            tests/upstream_reuse/blacklist.json
           sparse-checkout-cone-mode: false
           path: ${{ steps.runtime.outputs.trusted_rel }}
           persist-credentials: false
@@ -216,7 +223,7 @@ jobs:
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
 
-      - name: Run strict M890 reuse on K8s PPU cluster
+      - name: Run the upstream Prefix Cache suite on M890
         id: cluster
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
         env:
@@ -290,6 +297,7 @@ jobs:
           REQUIRED = {
               "reuse/runtime-identity.json",
               "reuse/pytest.log",
+              "reuse/pytest.xml",
               "reuse/environment.log",
           }
 

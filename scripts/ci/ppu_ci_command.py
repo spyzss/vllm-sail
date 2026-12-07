@@ -19,6 +19,8 @@ MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
+UPSTREAM_REUSE_BLACKLIST = "tests/upstream_reuse/blacklist.json"
+REUSE_RUNNERS = "scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_upstream_reuse.py"
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
     ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
@@ -27,11 +29,9 @@ CI_REUSE_FILES = set(
     "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
     "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json "
     "scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh "
-    "scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
+    f"scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh {REUSE_RUNNERS} "
     "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh "
-    "requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml "
-    "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml "
-    "tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
+    "requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml".split()
 )
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 SKIP_PPU_PREFIXES = tuple(
@@ -42,7 +42,7 @@ SKIP_PPU_FILES = {
     *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
     *(
         f"tests/ut/test_{n}.py"
-        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity model_sanity_runner nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_sanity ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge upstream_reuse_harness".split()
+        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity model_sanity_runner nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_sanity ppu_upstream_reuse ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge".split()
     ),
 }
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
@@ -607,20 +607,19 @@ class Controller:
         if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
             cjson = ""
         run_all = not skip and not cjson
-        fixture_dir = "tests/upstream_reuse/config_fixtures/"
-        launcher = "scripts/ci/ppu_upstream_reuse.sh"
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
-            and all(
-                path == "tests/upstream_reuse/REUSE_MANIFEST.toml"
-                or (path.startswith(fixture_dir) and path.endswith(".json"))
-                for path in paths
-            )
+            and paths == [UPSTREAM_REUSE_BLACKLIST]
             and best_effort(
                 lambda: (
-                    self.tree_entries(h)[launcher]
-                    == self.tree_entries(self.env["GITHUB_SHA"])[launcher]
+                    self.tree_entries(h)[UPSTREAM_REUSE_BLACKLIST][:2]
+                    == ("100644", "blob")
+                    and all(
+                        self.tree_entries(h)[path]
+                        == self.tree_entries(self.env["GITHUB_SHA"])[path]
+                        for path in REUSE_RUNNERS.split()
+                    )
                 )
             )
         )

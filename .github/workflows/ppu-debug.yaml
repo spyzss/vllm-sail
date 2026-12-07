@@ -16,13 +16,17 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, kernel-perf]
+        options: [both, pin-ut, model-tests, kernel-perf, upstream-reuse]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
         required: false
         default: qwen3.8-27b-m890p
         type: string
+      reuse_offline:
+        description: Disable container networking for upstream reuse diagnostics
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,3 +70,112 @@ jobs:
       pr_mode: false
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
+
+  upstream-reuse:
+    name: PPU upstream reuse
+    if: inputs.target == 'upstream-reuse' && !inputs.reuse_offline
+    uses: ./.github/workflows/_ppu-upstream-reuse.yaml
+    with:
+      pr_mode: false
+      build_run_id: ${{ inputs.build_run_id }}
+      wheel_source_sha: ${{ inputs.wheel_source_sha }}
+
+  prepare-reuse-deps:
+    name: Stage offline reuse dependencies
+    if: inputs.target == 'upstream-reuse' && inputs.reuse_offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/upstream_reuse/debug-requirements.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: |
+          python3 -m pip download --no-deps --only-binary=:all: --require-hashes \
+            -r tests/upstream_reuse/debug-requirements.txt -d "${RUNNER_TEMP}/reuse-deps"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reuse-debug-deps
+          path: ${{ runner.temp }}/reuse-deps/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+
+  offline-upstream-reuse:
+    name: Offline upstream reuse (M890 single card)
+    needs: prepare-reuse-deps
+    runs-on: 8-ppu-m890p
+    timeout-minutes: 120
+    env:
+      GIT_CONFIG_NOSYSTEM: "1"
+    steps:
+      - name: Require disabled cache access
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (process.env.ACTIONS_CACHE_MODE !== 'none') {
+              core.setFailed('PPU CI requires cache-mode: none');
+            }
+      - name: Prepare isolated debug directories
+        id: workspace
+        shell: bash
+        run: |
+          dir="$(mktemp -d "${GITHUB_WORKSPACE}/.ppu-reuse-debug.XXXXXXXX")"
+          printf 'root=%s\nrel=%s\n' "$dir" "${dir##*/}" >> "$GITHUB_OUTPUT"
+          printf 'GIT_CONFIG_GLOBAL=%s\n' "$dir/git-config" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: ${{ steps.workspace.outputs.rel }}/source
+          persist-credentials: false
+      - name: Resolve the upstream revision and runtime image
+        id: runtime
+        working-directory: ${{ steps.workspace.outputs.root }}/source
+        shell: bash
+        run: |
+          pin="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
+          [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          printf 'ref=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+          python3 -I scripts/ci/ppu_ci_images.py --github-env "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ steps.runtime.outputs.ref }}
+          path: ${{ steps.workspace.outputs.rel }}/upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ppu-wheels-${{ inputs.build_run_id }}
+          path: ${{ steps.workspace.outputs.root }}/wheels
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: reuse-debug-deps
+          path: ${{ steps.workspace.outputs.root }}/wheels/test-deps
+      - name: Run upstream reuse with networking disabled
+        env:
+          HF_HOME: /nas_aisw/datasets/hf_cache
+          PPU_CI_REUSE_CHECKPOINT_ROOT: /nas_aisw/datasets/checkpoints/LLM
+          PPU_CI_SOURCE_DIR: ${{ steps.workspace.outputs.root }}/source
+          PPU_CI_SOURCE_SHA: ${{ github.sha }}
+          PPU_CI_UPSTREAM_DIR: ${{ steps.workspace.outputs.root }}/upstream
+          PPU_CI_WHEELS_DIR: ${{ steps.workspace.outputs.root }}/wheels
+          PPU_CI_ARTIFACT_DIR: ${{ steps.workspace.outputs.root }}/reports
+          PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+          PPU_CI_DEVICE_COUNT: "1"
+          PPU_CI_REQUIRE_PR_ARTIFACT: "false"
+          PPU_CI_REUSE_OFFLINE: "true"
+        run: bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" upstream-reuse
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.workspace.outcome == 'success'
+        with:
+          name: ppu-upstream-reuse-offline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.workspace.outputs.root }}/reports/
+          retention-days: 14
+      - name: Clean up debug directories
+        if: always() && steps.workspace.outcome == 'success'
+        env:
+          WORK_DIR: ${{ steps.workspace.outputs.root }}
+        run: rm -rf -- "${WORK_DIR:?}"
