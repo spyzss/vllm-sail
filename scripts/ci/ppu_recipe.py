@@ -6136,8 +6136,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         _format_topology_summary(resolved),
                         _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
-                            resolved["flags"],
-                            resolved["server_env"],
+                            resolved["flags"], resolved["server_env"]
                         ),
                     ]
                 )
@@ -6521,6 +6520,8 @@ def _format_env_diff(
 ) -> str:
     b_env = base_env or {}
     h_env = head_env or {}
+    if b_env == h_env:
+        return "—"
     parts: list[str] = []
     for key in sorted(set(b_env) | set(h_env)):
         if key not in h_env:
