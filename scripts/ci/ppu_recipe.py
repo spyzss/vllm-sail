@@ -3671,6 +3671,8 @@ def _resolve_recipe_from_doc(
                 if eff_preset is None and st.get("preset"):
                     eff_preset = st["preset"]
                     break
+        elif tier == "light_perf" and eff_preset is None:
+            eff_preset = tier_cfg.get("preset")
 
     variants_blk = recipe.get("variants", {})
     if eff_variant not in variants_blk:
@@ -5032,12 +5034,17 @@ def validate_policy_structure(
             light_perf_context = f"{context}.tiers.light_perf"
             light_perf = _check_keys(
                 tiers["light_perf"],
-                allowed={"groups"},
+                allowed={"groups", "preset"},
                 required={"groups"},
                 context=light_perf_context,
             )
             if recipe_path is None:
                 raise ValidationError(f"{light_perf_context} requires a recipe")
+            preset = light_perf.get("preset")
+            if "preset" in light_perf and (not isinstance(preset, str) or not preset):
+                raise ValidationError(
+                    f"{light_perf_context}.preset must be a non-empty string"
+                )
             _validate_light_perf_groups(
                 light_perf["groups"], context=light_perf_context
             )
@@ -5046,6 +5053,7 @@ def validate_policy_structure(
                 tier="light_perf",
                 variant=policy_variant,
                 hardware=policy["hardware"],
+                preset=preset,
             )
         if "fast_sanity" in tiers:
             fs = _check_keys(

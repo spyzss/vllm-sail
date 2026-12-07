@@ -15,7 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts/ci"
 POLICY = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-BASELINE = ROOT / "tests/e2e/perf/baselines/890p/deepseek-v4.1-flash-light-perf.json"
+BASELINE = ROOT / "tests/e2e/perf/baselines/890p/deepseek-v4.1-flash-prefill.json"
 
 
 @pytest.fixture
@@ -51,6 +51,7 @@ def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
     commands = runner.commands(
         resolved, policy["tiers"]["light_perf"]["groups"], tmp_path, tmp_path
     )
+    assert resolved["preset"] == "prefill"
     assert list(commands) == ["prefill"]
     for cmd in commands.values():
         assert "--nproc-per-node=8" in cmd
@@ -74,6 +75,30 @@ def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
         "prefill_64k=65536",
         "prefill_100k=102400",
     ]
+
+
+def test_prefill_preset_updates_forward_engine_settings(tmp_path, modules):
+    recipe, runner = modules
+    policy = recipe._load_yaml(POLICY)
+    doc = recipe._load_yaml(ROOT / policy["recipe"])
+    doc["presets"]["prefill"]["args"] = ["--block-size", "64"]
+    doc["presets"]["prefill"]["env"] = {"VLLM_ENGINE_READY_TIMEOUT_S": "120"}
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(yaml.safe_dump(doc))
+    policy["recipe"] = recipe_path.name
+    policy["tiers"] = {"light_perf": policy["tiers"]["light_perf"]}
+    policy_path = tmp_path / POLICY.name
+    policy_path.write_text(yaml.safe_dump(policy))
+
+    resolved = recipe.resolve_recipe(
+        recipe_path, policy_path=policy_path, base_dir=tmp_path, tier="light_perf"
+    )
+    commands = runner.commands(
+        resolved, policy["tiers"]["light_perf"]["groups"], tmp_path, tmp_path
+    )
+    argv = commands["prefill"]
+    assert argv[argv.index("--block-size") + 1] == "64"
+    assert resolved["server_env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "120"
 
 
 def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
@@ -145,17 +170,40 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
         runner.read_measurements(path, expected, 8, routing=wrong_routing)
     with pytest.raises(ValueError, match="rank count"):
         runner.read_measurements(path, expected, 4)
-    baseline = {"schema_version": 1, "config": {"devices": 8}, "metrics": metrics}
-    result = runner.assess(baseline, baseline)
+    baseline = {"config": {"devices": 8}, "metrics": metrics}
+    baselines = {"prefill": baseline}
+    result = runner.assess(baselines, baselines)
     assert result["status"] == "pass"
-    assert runner.assess({**baseline, "config": None}, baseline) == {
+    assert runner.assess({"prefill": {**baseline, "config": {}}}, baselines) == {
         **result,
         "config_mismatch": ["devices"],
     }
 
 
+def test_baseline_validates_case_names_and_shapes(tmp_path, modules):
+    recipe, runner = modules
+    policy = recipe._load_yaml(POLICY)
+    cases = policy["tiers"]["light_perf"]["groups"]["prefill"]["cases"]
+    expected = {case.split("=", 1)[0]: [] for case in cases}
+    digest = runner.fingerprint(sorted(cases))
+    baseline = json.loads(BASELINE.read_text())
+    path = tmp_path / BASELINE.name
+
+    with pytest.raises(ValueError, match="Missing light perf baseline"):
+        runner.load_baseline(path, expected, digest)
+    runner.write_json(path, baseline)
+    assert runner.load_baseline(path, expected, digest) == baseline
+    changed_cases = ["prefill_4k=4097", *cases[1:]]
+    with pytest.raises(ValueError, match="must match the configured case shapes"):
+        runner.load_baseline(path, expected, runner.fingerprint(sorted(changed_cases)))
+    del baseline["metrics"]["prefill_4k"]
+    runner.write_json(path, baseline)
+    with pytest.raises(ValueError, match="must match the configured case shapes"):
+        runner.load_baseline(path, expected, digest)
+
+
 @pytest.mark.parametrize("routing", ["zipf", "balanced"])
-def test_run_measures_when_torch_fingerprint_differs(
+def test_run_compares_and_captures_prefill_baseline(
     tmp_path, monkeypatch, modules, routing
 ):
     recipe, runner = modules
@@ -227,12 +275,33 @@ def test_run_measures_when_torch_fingerprint_differs(
     assert ("--exclude-sampler" in command) == (routing == "zipf")
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
-    assert {"checkpoint_files_sha256", "torch_sha256"} <= set(
-        summary["config_mismatch"]
-    )
+    assert {
+        "benchmark_args_sha256",
+        "checkpoint_files_sha256",
+        "kv_cache_memory_bytes",
+        "torch_sha256",
+    } <= set(summary["config_mismatch"])
     assert {case["case"]: case["status"] for case in summary["cases"]} == dict.fromkeys(
         baseline["metrics"], "PASS"
     )
+
+    args.capture_baseline = True
+    assert runner.run(args) == 0
+    captured = json.loads((args.results_dir / BASELINE.name).read_text())
+    assert captured["metrics"] == baseline["metrics"]
+    assert captured["provenance"]["preset"] == "prefill"
+    assert (
+        captured["config"]["case_shapes_sha256"]
+        == baseline["config"]["case_shapes_sha256"]
+    )
+    assert captured["config"]["kv_cache_memory_bytes"] is None
+    assert {"benchmark_args", "groups"}.isdisjoint(captured["config"])
+    runner.write_json(baseline_path, captured)
+    args.capture_baseline = False
+    assert runner.run(args) == 0
+    summary = json.loads((args.results_dir / "summary.json").read_text())
+    assert "config_mismatch" not in summary
+    assert len(summary["cases"]) == len(captured["metrics"])
 
 
 @pytest.mark.parametrize("torch_differs", [False, True])
@@ -253,7 +322,6 @@ def test_light_perf_regression_threshold(
 ):
     _, runner = modules
     baseline = {
-        "schema_version": 1,
         "config": {"torch_sha256": "baseline"},
         "metrics": {"prefill_4k": {"median_us": 100, "cv": 0}},
     }
@@ -262,7 +330,7 @@ def test_light_perf_regression_threshold(
         "config": {"torch_sha256": "current" if torch_differs else "baseline"},
         "metrics": {"prefill_4k": {"median_us": median_us, "cv": cv}},
     }
-    actual = runner.assess(current, baseline)
+    actual = runner.assess({"prefill": current}, {"prefill": baseline})
     assert actual["cases"][0]["status"] == case_status
     assert actual["failure_reason"] == reason
     assert actual["status"] == ("pass" if case_status == "PASS" else "fail")
@@ -280,13 +348,17 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     baseline_us = baseline["metrics"]["prefill_16k"]["median_us"]
     current = {
         **baseline,
-        "config": {**baseline["config"], "torch_sha256": "current"},
+        "config": {
+            **baseline["config"],
+            "torch_sha256": "current",
+            "kv_cache_memory_bytes": None,
+        },
         "metrics": {
             **baseline["metrics"],
             "prefill_16k": {"median_us": baseline_us * 1.06, "cv": 0},
         },
     }
-    report = runner.assess(current, baseline)
+    report = runner.assess({"prefill": current}, {"prefill": baseline})
     assert report["status"] == "fail"
     assert sum(case["status"] == "FAIL" for case in report["cases"]) == 1
 
@@ -317,7 +389,10 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     assert runner.publish() == 0
     assert (tmp_path / "outputs").read_text() == "status=fail\n"
     assert "| +6.00% | FAIL |" in summary.read_text()
-    assert "Baseline configuration differs in torch_sha256." in summary.read_text()
+    assert (
+        "Baseline configuration differs in kv_cache_memory_bytes, torch_sha256."
+        in summary.read_text()
+    )
 
     recipe_job = "Recipe model sanity & micro-E2E / Model sanity & micro-E2E atlas"
     light_perf_job = (

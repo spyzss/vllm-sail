@@ -9,6 +9,7 @@ accuracy_gate:
   save_per_question: true
 tiers:
   light_perf:
+    preset: prefill
     groups:
       prefill:
         max_model_len: 102528

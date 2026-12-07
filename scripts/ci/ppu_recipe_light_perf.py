@@ -23,15 +23,18 @@ VLLM_CLI_MODULE = "vllm.entrypoints.cli.main"
 REGRESSION_LIMIT = Decimal("1.05")
 MAX_CV = 0.15
 CASE_NAME = re.compile(r"[a-z0-9_]{1,64}")
+BASELINE_SCHEMA_VERSION = 2
 BASELINE_CONFIG_FIELDS = (
-    "benchmark_args",
+    "benchmark_args_sha256",
     "checkpoint_files_sha256",
     "devices",
-    "groups",
+    "kv_cache_memory_bytes",
     "recipe_config_digest",
     "sdk_sha256",
     "torch_sha256",
 )
+# The trusted publisher can also receive summaries from older target refs.
+PUBLISHED_CONFIG_FIELDS = (*BASELINE_CONFIG_FIELDS, "benchmark_args", "groups")
 
 
 def write_json(path, data):
@@ -114,6 +117,26 @@ def benchmark_args(argv, model_id):
     return [arg for arg in args if arg != "--exclude-sampler"]
 
 
+def fingerprint(data):
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def baseline_config(common_config, argv, cases):
+    """Record how the baseline was measured without embedding the command."""
+    from ppu_recipe import _flag_value, _parse_flag_entries
+
+    kv_cache_limit = _flag_value(
+        _parse_flag_entries(argv[2:]), "--kv-cache-memory-bytes"
+    )
+    return {
+        **common_config,
+        "benchmark_args_sha256": fingerprint(argv),
+        "case_shapes_sha256": fingerprint(sorted(cases)),
+        "kv_cache_memory_bytes": kv_cache_limit,
+    }
+
+
 def run_benchmark(argv, env, log):
     from ppu_recipe_runner import _stop_server as stop_process_group
 
@@ -185,38 +208,67 @@ def read_measurements(path, expected, rank_count, *, routing="zipf"):
     return metrics
 
 
-def assess(current, baseline):
-    if baseline["schema_version"] != 1:
-        raise ValueError("Unsupported light perf baseline schema")
-    current_metrics, baseline_metrics = current["metrics"], baseline["metrics"]
-    if current_metrics.keys() != baseline_metrics.keys():
-        raise ValueError("Baseline must contain exactly the measured cases")
-    rows = []
-    for name, metric in current_metrics.items():
-        reference = baseline_metrics[name]
-        baseline_us, cv = reference["median_us"], reference["cv"]
-        median_us = metric["median_us"]
+def load_baseline(path, expected, case_shapes_sha256):
+    try:
+        baseline = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ValueError(f"Missing light perf baseline {path.name}") from error
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid light perf baseline JSON in {path.name}") from error
+    if (
+        not isinstance(baseline, dict)
+        or baseline.get("schema_version") != BASELINE_SCHEMA_VERSION
+    ):
+        raise ValueError(f"Unsupported light perf baseline schema in {path.name}")
+    config, metrics = baseline.get("config"), baseline.get("metrics")
+    if (
+        not isinstance(config, dict)
+        or config.get("case_shapes_sha256") != case_shapes_sha256
+        or not isinstance(metrics, dict)
+        or metrics.keys() != expected.keys()
+    ):
+        raise ValueError(f"Baseline {path.name} must match the configured case shapes")
+    for name, metric in metrics.items():
         if (
-            not positive(baseline_us)
-            or type(cv) not in (int, float)
-            or not 0 <= cv <= MAX_CV
+            not isinstance(metric, dict)
+            or not positive(metric.get("median_us"))
+            or type(metric.get("cv")) not in (int, float)
+            or not 0 <= metric["cv"] <= MAX_CV
         ):
-            raise ValueError("Invalid light perf baseline metric")
-        if Decimal(str(median_us)) > Decimal(str(baseline_us)) * REGRESSION_LIMIT:
-            status = "FAIL"
-        elif metric["cv"] > MAX_CV:
-            status = "UNSTABLE"
-        else:
-            status = "PASS"
-        rows.append(
-            {
-                "case": name,
-                "status": status,
-                "median_us": median_us,
-                "baseline_us": baseline_us,
-                "delta": (median_us - baseline_us) / baseline_us,
-            }
+            raise ValueError(
+                f"Invalid light perf baseline metric for {name} in {path.name}"
+            )
+    return baseline
+
+
+def assess(measurements, baselines):
+    rows = []
+    config_mismatch = set()
+    for group, current in measurements.items():
+        baseline = baselines[group]
+        config_mismatch.update(
+            field
+            for field in BASELINE_CONFIG_FIELDS
+            if baseline["config"].get(field) != current["config"].get(field)
         )
+        for name, metric in current["metrics"].items():
+            baseline_us = baseline["metrics"][name]["median_us"]
+            median_us = metric["median_us"]
+            if Decimal(str(median_us)) > Decimal(str(baseline_us)) * REGRESSION_LIMIT:
+                status = "FAIL"
+            elif metric["cv"] > MAX_CV:
+                status = "UNSTABLE"
+            else:
+                status = "PASS"
+            rows.append(
+                {
+                    "case": name,
+                    "status": status,
+                    "median_us": median_us,
+                    "baseline_us": baseline_us,
+                    "delta": (median_us - baseline_us) / baseline_us,
+                }
+            )
     failed = {row["status"] for row in rows}
     reason = (
         "light_perf_regression"
@@ -230,19 +282,8 @@ def assess(current, baseline):
         "failure_reason": reason,
         "cases": rows,
     }
-    baseline_config = baseline.get("config")
-    if not isinstance(baseline_config, dict):
-        baseline_config = {}
-    current_config = current.get("config")
-    if not isinstance(current_config, dict):
-        current_config = {}
-    config_mismatch = [
-        field
-        for field in BASELINE_CONFIG_FIELDS
-        if baseline_config.get(field) != current_config.get(field)
-    ]
     if config_mismatch:
-        summary["config_mismatch"] = config_mismatch
+        summary["config_mismatch"] = sorted(config_mismatch)
     return summary
 
 
@@ -307,41 +348,67 @@ def run(args):
         routing=routing,
         exclude_sampler="--exclude-sampler" in options,
     )
+    common_config = {
+        "recipe_config_digest": resolved["config_digest"],
+        "checkpoint_files_sha256": checkpoint_hashes,
+        "devices": devices,
+        "sdk_sha256": stack["sdk_sha256"],
+        "torch_sha256": stack["torch_sha256"],
+    }
+    normalized_commands = {
+        name: benchmark_args(argv, resolved["hf_model_id"])
+        for name, argv in cmd.items()
+    }
     current = {
         "schema_version": 1,
         "config": {
-            "recipe_config_digest": resolved["config_digest"],
-            "checkpoint_files_sha256": checkpoint_hashes,
-            "devices": devices,
-            "sdk_sha256": stack["sdk_sha256"],
-            "torch_sha256": stack["torch_sha256"],
+            **common_config,
             "groups": groups,
-            "benchmark_args": {
-                name: benchmark_args(argv, resolved["hf_model_id"])
-                for name, argv in cmd.items()
-            },
+            "benchmark_args": normalized_commands,
         },
         "provenance": {
             "commits": provenance["commits"],
+            "hardware": resolved["hardware"],
+            "policy": args.policy.stem,
+            "precision": resolved["precision"],
+            "preset": resolved["preset"],
+            "variant": resolved["variant"],
             **checkpoint_info,
             "runtime_image_digest": provenance.get("runtime_image_digest"),
             "runtime_image_id": provenance.get("runtime_image_id"),
         },
         "metrics": {},
     }
-    baseline_name = f"{args.policy.stem}-light-perf.json"
-    baseline = None
-    if not args.capture_baseline:
-        path = ROOT / "tests/e2e/perf/baselines/890p" / baseline_name
-        baseline = json.loads(path.read_text())
+    baseline_dir = (
+        output if args.capture_baseline else ROOT / "tests/e2e/perf/baselines/890p"
+    )
+    baseline_paths = {
+        name: baseline_dir / f"{args.policy.stem}-{name}.json" for name in groups
+    }
+    expected = {}
+    baselines = {}
+    measurements = {}
+    for name, group in groups.items():
+        cases = [parse_case(raw) for raw in group["cases"]]
+        expected[name] = {
+            case.name: [asdict(req) for req in case.requests] for case in cases
+        }
+        config = baseline_config(
+            common_config, normalized_commands[name], group["cases"]
+        )
+        measurements[name] = {
+            "schema_version": BASELINE_SCHEMA_VERSION,
+            "config": config,
+            "provenance": current["provenance"],
+        }
+        if not args.capture_baseline:
+            baselines[name] = load_baseline(
+                baseline_paths[name], expected[name], config["case_shapes_sha256"]
+            )
 
     write_json(output / "commands.json", {"argv": cmd, "env": resolved["server_env"]})
     env = {**os.environ, **resolved["server_env"]}
     for name, argv in cmd.items():
-        expected = {}
-        for raw in groups[name]["cases"]:
-            case = parse_case(raw)
-            expected[case.name] = [asdict(req) for req in case.requests]
         try:
             with (output / f"{name}.log").open("w") as log:
                 run_benchmark(argv, env, log)
@@ -359,19 +426,22 @@ def run(args):
                 },
             )
             return 1
-        current["metrics"].update(
-            read_measurements(output / f"{name}.json", expected, count, routing=routing)
+        metrics = read_measurements(
+            output / f"{name}.json", expected[name], count, routing=routing
         )
+        measurements[name]["metrics"] = metrics
+        current["metrics"].update(metrics)
     redact_and_verify_public_payload(current)
     write_json(output / "measurement.json", current)
 
-    if baseline is not None:
-        summary = assess(current, baseline)
-    else:
+    if args.capture_baseline:
         if any(metric["cv"] > MAX_CV for metric in current["metrics"].values()):
             raise ValueError("Cannot capture unstable light perf measurements")
-        write_json(output / baseline_name, current)
+        for name, measurement in measurements.items():
+            write_json(baseline_paths[name], measurement)
         summary = {"status": "pass", "failure_reason": "not_applicable", "cases": []}
+    else:
+        summary = assess(measurements, baselines)
     write_json(output / "summary.json", summary)
     return 0 if summary["status"] == "pass" else 1
 
@@ -407,7 +477,7 @@ def publish():
         reported_mismatch = report.get("config_mismatch")
         if isinstance(reported_mismatch, list):
             config_mismatch = [
-                field for field in BASELINE_CONFIG_FIELDS if field in reported_mismatch
+                field for field in PUBLISHED_CONFIG_FIELDS if field in reported_mismatch
             ]
         cases = report["cases"]
         if not isinstance(cases, list):

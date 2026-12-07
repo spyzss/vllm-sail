@@ -242,8 +242,10 @@ enabling the default-branch cron fan-out.
 
 In the **PPU accuracy nightly** Action, set `models` to
 `light_perf:deepseek-v4.1-flash` and build wheels from the selected ref. This runs
-the DeepSeek-V4.1-Flash TP8 prefill cases on eight M890 devices. Future decode
-coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
+the DeepSeek-V4.1-Flash TP8 prefill cases on eight M890 devices. The forward
+benchmark takes engine flags and environment variables from the recipe's
+`prefill` preset and workload limits and case shapes from the policy. Future
+decode coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
@@ -253,11 +255,16 @@ checked-in baseline. The scheduled lane is controlled by
 The recipe container entrypoint can capture a replacement baseline on an
 M890 runtime. Set `TIER=light_perf` and
 `PPU_LIGHT_PERF_CAPTURE_BASELINE=true` with the verified wheels, model cache and
-recipe paths. Keep the raw results under the run directory and commit the
-generated baseline JSON under `tests/e2e/perf/baselines/890p/`.
+recipe paths. Keep the commands and raw measurements under the run directory.
+Review and add each generated `<model-slug>-<case-group>.json` under
+`tests/e2e/perf/baselines/890p/` with `git add -f`. For example,
+`deepseek-v4.1-flash-prefill.json` stores all four prefill shapes together.
 `PPU_LIGHT_PERF_LOCAL_CHECKPOINT` can point to the mounted checkpoint export for
 this capture. Nightly uses the recorded content hashes to report any
 differences in model or tokenizer files alongside the latency results.
+The DeepSeek-V4.1-Flash prefill baseline records a fixed 16 GiB KV cache budget.
+The current recipe uses automatic allocation, which appears as a
+`kv_cache_memory_bytes` difference in the summary.
 
 ## Reporting issues
 
