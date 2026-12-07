@@ -54,11 +54,10 @@ on:
         description: JSON array of PR changed repository paths for fast_sanity selection
         type: string
         default: ""
-    secrets:
-      ci_registry_username:
-        required: false
-      ci_registry_token:
-        required: false
+      upstream_reuse_only:
+        description: Require the upstream reuse lane as the only device test
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -92,9 +91,8 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: 8-ppu-m890p
-    # A cold pull of the full runtime may exceed the Preview budget.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 25 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
@@ -136,25 +134,28 @@ jobs:
           path: ${{ steps.workspace.outputs.trusted_rel }}
           persist-credentials: false
 
+      - name: Verify trusted CI scripts revision
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
+        run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
         shell: bash
         env:
-          EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
           python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
 
-      - name: Resolve the CUDA-compatible PPU runtime
+      - name: Validate trusted PPU runtime image config
         id: image
         env:
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
-          PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
         run: |
-          image_id="$(bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
-          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+          runtime_image="$(python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image)"
+          test -n "$runtime_image"
+          printf 'runtime_image=%s\n' "$runtime_image" >> "$GITHUB_OUTPUT"
 
       # Release branches cut before the M890 reuse lane do not ship its entry
       # script, so their PRs skip the lane instead of failing on an unknown mode.
@@ -171,6 +172,7 @@ jobs:
 
       - name: Detect Recipe Fast Sanity support
         id: recipe
+        if: ${{ !inputs.upstream_reuse_only }}
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
         run: |
@@ -196,27 +198,24 @@ jobs:
         id: recipe_matrix
         if: >-
           ${{ !inputs.skip_device_tests &&
+          !inputs.upstream_reuse_only &&
           (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
           steps.recipe.outputs.supported == 'true' }}
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
-          IMAGE_ID: ${{ steps.image.outputs.image_id }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || contains(github.event.pull_request.labels.*.name, 'ready-run-all-tests') }}
           CHANGED_FILES_JSON: ${{ inputs.changed_files || '' }}
         run: |
           source_dir="$(realpath "${SOURCE_DIR}")"
-          selector_path="${source_dir}/scripts/ci/ppu_e2e_select.py"
-          trusted_select="${TRUSTED_DIR:+${TRUSTED_DIR}/scripts/ci/ppu_e2e_select.py}"
-          extra_mounts=()
+          trusted_select="$(realpath "${TRUSTED_DIR}/scripts/ci/ppu_e2e_select.py")"
           extra_args=()
           changed_file=""
+          venv_dir=""
+          trap 'rm -rf "${changed_file:-}" "${venv_dir:-}"' EXIT
           allow_empty=false
-          trap 'rm -f "${changed_file:-}"' EXIT
           if [[ "${RUN_ALL_TESTS:-false}" == true ]]; then
-            if [[ -f "$selector_path" ]] && grep -Fq -- '--include-all' "$selector_path"; then
-              extra_args+=(--include-all)
-            fi
+            extra_args+=(--include-all)
           elif [[ -n "${CHANGED_FILES_JSON:-}" ]]; then
             changed_file="$(mktemp "${RUNNER_TEMP:-/tmp}/changed-files.XXXXXX")"
             allow_empty="$(python3 -I - "$changed_file" "${trusted_select}" <<'PY'
@@ -243,23 +242,18 @@ jobs:
           print("true" if allowed else "false")
           PY
           )"
-            if [[ -f "$selector_path" ]] && grep -Fq -- '--changed-files-file' "$selector_path"; then
-              chmod 0644 "$changed_file"
-              extra_mounts+=(--mount "type=bind,source=${changed_file},target=/changed_files.txt,readonly")
-              extra_args+=(--changed-files-file /changed_files.txt)
-            fi
-          elif [[ -f "$selector_path" ]] && grep -Fq -- '--pr-default' "$selector_path"; then
+            extra_args+=(--changed-files-file "${changed_file}")
+          else
             extra_args+=(--pr-default)
           fi
-          matrix_line="$(docker run --rm --runtime=runc --network=none --read-only \
-            --cap-drop=ALL --security-opt=no-new-privileges \
-            --env NVIDIA_VISIBLE_DEVICES=void \
-            --env PYTHONDONTWRITEBYTECODE=1 \
-            --mount "type=bind,source=${source_dir},target=/source,readonly" \
-            ${extra_mounts[@]+"${extra_mounts[@]}"} \
-            --workdir /source \
-            --entrypoint python3 "${IMAGE_ID}" \
-            -I -B /source/scripts/ci/ppu_e2e_select.py --recipes "" fast_sanity ${extra_args[@]+"${extra_args[@]}"})"
+          py_bin="python3"
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyyaml-venv.XXXXXX")"
+            python3 -m venv "$venv_dir"
+            "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML
+            py_bin="$venv_dir/bin/python"
+          fi
+          matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
             echo "Invalid recipe_matrix output from selector" >&2
             exit 1
@@ -314,9 +308,6 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-build.yaml
-    secrets:
-      ci_registry_username: ${{ secrets.ci_registry_username }}
-      ci_registry_token: ${{ secrets.ci_registry_token }}
     with:
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       resolve_native_donors: ${{ github.event_name == 'pull_request' || inputs.resolve_native_donors }}
@@ -327,6 +318,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      !inputs.upstream_reuse_only &&
       needs.runtime-image.result == 'success' &&
       (github.event_name != 'pull_request' ||
       ((((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
@@ -353,6 +345,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      !inputs.upstream_reuse_only &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'false' &&
       (github.event_name != 'pull_request' ||
@@ -381,6 +374,7 @@ jobs:
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       !inputs.skip_device_tests &&
+      !inputs.upstream_reuse_only &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'true' &&
       needs.runtime-image.outputs.recipe_matrix != '{"include":[]}' &&
@@ -442,7 +436,7 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ${{ inputs.skip_ppu && 'ubuntu-latest' || '8-ppu-m890p' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every PPU stage to succeed
@@ -450,18 +444,20 @@ jobs:
           JOB_RESULTS: ${{ toJSON(needs) }}
           SKIP_PPU: ${{ inputs.skip_ppu }}
           SKIP_DEVICE_TESTS: ${{ inputs.skip_device_tests }}
+          UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || '' }}
           EXISTING_BUILD_RUN_ID: ${{ inputs.existing_build_run_id || '' }}
           WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || '' }}
         run: |
-          python - <<'PYTHON'
+          python3 - <<'PYTHON'
           import json
           import os
 
           results = json.loads(os.environ["JOB_RESULTS"])
           for job, result in results.items():
               print(f"{job}: {result['result']}")
-          if os.environ["SKIP_PPU"] == "true":
+          upstream_reuse_only = os.environ.get("UPSTREAM_REUSE_ONLY") == "true"
+          if os.environ["SKIP_PPU"] == "true" and not upstream_reuse_only:
               unexpected = {
                   job: result["result"]
                   for job, result in results.items()
@@ -497,6 +493,11 @@ jobs:
           )
           for job in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
               result = results.get(job, {}).get("result")
+              if upstream_reuse_only:
+                  expected = "success" if job == "upstream-reuse" else "skipped"
+                  if result != expected:
+                      raise SystemExit(f"{job} must report {expected} for upstream reuse only: {result}")
+                  continue
               if skip_device_tests and result == "skipped":
                   continue
               if (

@@ -35,11 +35,8 @@ name: PPU accuracy nightly
 #     only reports "created" and uploads a *.pending-review.json artifact for
 #     a human to promote into the repository.
 #
-# Chip coverage: the lane runs on the self-hosted 8-ppu-m890p runner and uses
-# whatever devices that host exposes, so deepseek-v4-int8 (catalog board
-# OAM-810E) exercises the ZW-M890P int8 path here and its golden is bound to
-# that chip. A true 810E lane needs the ppu-scheduler-action route the kernel
-# and perf lanes use, which the local Docker wrapper cannot provide.
+# Legacy accuracy still uses the host runner. Recipe jobs request their board
+# and device count from the cluster; a missing golden is not a passing gate.
 #
 # Schedule: 16:00 UTC = 00:00 CST. The accuracy cases are long, so the window
 # starts at midnight CST ahead of the 18:30 UTC upstream-reuse and 20:00 UTC
@@ -49,7 +46,7 @@ on:
   workflow_dispatch:
     inputs:
       models:
-        description: "Comma-separated legacy catalog keys (blank = all legacy when building wheels, or all Recipe model_sanity when skip_wheel_build=true), or recipe:<slug1,slug2> / recipe:all"
+        description: "Comma-separated legacy catalog keys (blank = all legacy when building wheels, or all Recipe model_sanity when skip_wheel_build=true), recipe:<slug1,slug2>, recipe:all, or light_perf:deepseek-v4.1-flash"
         required: false
         default: ""
         type: string
@@ -70,6 +67,11 @@ on:
         type: string
       skip_wheel_build:
         description: "Skip wheel build and run directly inside the prebuilt runtime image"
+        required: false
+        default: false
+        type: boolean
+      notify:
+        description: "Send Nightly summary notification on official branches (default: false; scheduled runs always notify)"
         required: false
         default: false
         type: boolean
@@ -139,16 +141,13 @@ jobs:
           MODELS: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && 'recipe:all' || '' }}
         run: |
           gh workflow run ppu-accuracy-nightly.yaml --repo "$GITHUB_REPOSITORY" \
-            --ref releases/v0.34.0 -f "models=$MODELS"
+            --ref releases/v0.34.0 -f "models=$MODELS" -f notify=true
 
   build:
     name: Build nightly wheels
     needs: select
     if: ${{ needs.select.result == 'success' && !inputs.skip_wheel_build }}
     uses: ./.github/workflows/ppu-build-and-test.yaml
-    secrets:
-      ci_registry_username: ${{ secrets.RELEASE_USERNAME }}
-      ci_registry_token: ${{ secrets.RELEASE_TOKEN }}
     with:
       # target_sha is the exact commit selected for this run, and the same
       # value goes to the accuracy calls below, so the checkout and the wheel
@@ -168,6 +167,7 @@ jobs:
       recipe_matrix: ${{ steps.select.outputs.recipe_matrix }}
       run_recipe: ${{ steps.select.outputs.run_recipe }}
       full_run: ${{ steps.select.outputs.full_run }}
+      run_light_perf: ${{ steps.select.outputs.run_light_perf }}
       target_sha: ${{ steps.select.outputs.target_sha }}
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -303,7 +303,7 @@ jobs:
           models = os.environ["MODELS"].strip()
           if (
               os.environ["SCHEDULED"] == "true"
-              or models.startswith("recipe:")
+              or models.startswith(("recipe:", "light_perf:"))
               or (os.environ["SKIP_WHEEL_BUILD"] == "true" and not models)
           ):
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
@@ -325,6 +325,7 @@ jobs:
           MODELS: ${{ inputs.models }}
           RECIPE_PUBLIC_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
           SCHEDULED_RECIPE_ENABLED: ${{ github.event_name == 'schedule' && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' }}
+          SCHEDULED_LIGHT_PERF_ENABLED: "false"
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
           VERIFIED_TARGET_SHA: ${{ steps.verify_target.outputs.target_sha }}
         run: |
@@ -353,6 +354,34 @@ jobs:
           skip_wheel_build = os.environ.get("SKIP_WHEEL_BUILD", "false") == "true"
           target_sha = os.environ["TARGET_SHA"]
           output = Path(os.environ["GITHUB_OUTPUT"])
+          light_perf_model = "deepseek-v4.1-flash"
+
+          def validate_light_perf_policy():
+              try:
+                  select.build_recipe_matrix(light_perf_model, "light_perf")
+              except ValueError as error:
+                  sys.exit(f"Light perf policy is unavailable for the selected target_ref: {error}")
+
+          if requested.startswith("light_perf:"):
+              if requested != f"light_perf:{light_perf_model}":
+                  sys.exit("Unknown light perf policy")
+              if skip_wheel_build or os.environ["RECIPE_PUBLIC_ENABLED"] != "true":
+                  sys.exit("Lightweight performance regression requires Recipe CI and wheels from this run")
+              validate_light_perf_policy()
+              with output.open("a", encoding="utf-8") as handle:
+                  handle.write(f"target_sha={target_sha}\n")
+                  handle.write(f"full_run={full_run}\n")
+                  handle.write("run_light_perf=true\n")
+              sys.exit(0)
+
+          if (
+              os.environ["SCHEDULED_RECIPE_ENABLED"] == "true"
+              and os.environ.get("SCHEDULED_LIGHT_PERF_ENABLED") == "true"
+          ):
+              validate_light_perf_policy()
+              with output.open("a", encoding="utf-8") as handle:
+                  handle.write("run_light_perf=true\n")
+
           if requested == "recipe:all" or (skip_wheel_build and requested == ""):
               if os.environ["RECIPE_PUBLIC_ENABLED"] != "true":
                   sys.exit("Recipe accuracy is disabled: PPU_RECIPE_PUBLIC_ENABLED must be true")
@@ -438,8 +467,13 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.select.result == 'success' &&
       inputs.image_tag != '' && inputs.image_digest == '' }}
-    runs-on: 8-ppu-m890p
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
@@ -466,6 +500,11 @@ jobs:
           path: ${{ steps.workspace.outputs.trusted_rel }}
           persist-credentials: false
 
+      - name: Provision image selection tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
         shell: bash
@@ -473,27 +512,33 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
-          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
+          if ! test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD 2>/dev/null)" = "$EXPECTED_SHA"; then
+            echo "::error::Trusted image configuration verification failed." >&2
+            exit 1
+          fi
+          if [[ -z "${PPU_CI_RUNTIME_IMAGE:-}" ]]; then
+            if ! python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV" 2>/dev/null; then
+              echo "::error::Runtime image selection failed." >&2
+              exit 1
+            fi
+          fi
 
       - name: Resolve tag to immutable digest once
         id: resolve
         env:
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ needs.select.outputs.version }}
+          PPU_CI_RUNTIME_IMAGE_REPO: ""
+          PPU_CI_RUNTIME_IMAGE_REPO_V034: ""
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          digest_file="$(mktemp "${RUNNER_TEMP}/ppu-runtime-digest.XXXXXX")"
-          image_id="$(PPU_CI_RUNTIME_DIGEST_OUT="$digest_file" bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
-          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          raw_digest="$(<"$digest_file")"
-          rm -f -- "$digest_file"
-          digest="${raw_digest#@}"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Failed to resolve immutable runtime image digest." >&2
+          if ! python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" \
+              --resolve-image --github-output "$GITHUB_OUTPUT" 2>/dev/null; then
+            echo "::error::Runtime image selection failed." >&2
             exit 1
           fi
-          printf 'image_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Clean up isolated checkout directories
         if: always() && steps.workspace.outcome == 'success'
@@ -506,7 +551,7 @@ jobs:
           for rel in "${TRUSTED_REL:-}"; do
             [[ -n "$rel" ]] || continue
             if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
-              echo "::warning::Skipping unexpected checkout path: $rel" >&2
+              echo "::warning::Skipping unexpected checkout path." >&2
               continue
             fi
             target="${GITHUB_WORKSPACE}/${rel}"
@@ -569,6 +614,8 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_mode: false
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
@@ -580,16 +627,36 @@ jobs:
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
 
+  recipe-light-perf:
+    name: Lightweight Performance Regression
+    needs: [build, select, resolve-image, accuracy, recipe-model-sanity]
+    if: >-
+      ${{ !cancelled() && needs.select.outputs.run_light_perf == 'true' &&
+      needs.build.result == 'success' &&
+      (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') }}
+    uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
+    with:
+      pr_head_sha: ${{ needs.select.outputs.target_sha }}
+      wheel_source_sha: ${{ needs.select.outputs.target_sha }}
+      build_run_id: ${{ github.run_id }}
+      models: deepseek-v4.1-flash
+      light_perf: true
+      runtime_version: ${{ needs.select.outputs.version }}
+      image_tag: ${{ inputs.image_tag }}
+      image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
+
   notify-summary:
     name: Notify Nightly summary
-    needs: [select, build, resolve-image, accuracy, recipe-model-sanity]
+    needs: [select, build, resolve-image, accuracy, recipe-model-sanity, recipe-light-perf]
     if: >-
       always() && !cancelled() &&
       github.repository == 'vllm-project/vllm-sail' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/releases/')) &&
       ((github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||
-       (github.event_name == 'workflow_dispatch' && needs.select.result == 'success' &&
-        needs.select.outputs.full_run == 'true'))
+       (github.event_name == 'workflow_dispatch' && inputs.notify == true &&
+        needs.select.result == 'success' && needs.select.outputs.full_run == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -640,6 +707,14 @@ jobs:
           pattern: ppu-nightly-legacy-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ppu-notify-artifacts
 
+      - name: Fetch public light perf summary
+        if: steps.configured.outputs.enabled == 'true' && needs.select.outputs.run_light_perf == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ppu-recipe-light_perf-*-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/ppu-notify-artifacts
+
       - name: Send one Markdown notification
         if: steps.configured.outputs.enabled == 'true'
         env:
@@ -652,6 +727,7 @@ jobs:
           NOTIFY_IMAGE_RESULT: ${{ needs.resolve-image.result }}
           NOTIFY_LEGACY_RESULT: ${{ needs.accuracy.result }}
           NOTIFY_RECIPE_RESULT: ${{ needs.recipe-model-sanity.result }}
+          NOTIFY_LIGHT_PERF_SELECTED: ${{ needs.select.outputs.run_light_perf }}
           NOTIFY_LEGACY_MATRIX: ${{ needs.select.outputs.matrix }}
           NOTIFY_RECIPE_MATRIX: ${{ needs.select.outputs.recipe_matrix }}
           PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}

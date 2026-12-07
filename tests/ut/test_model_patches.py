@@ -23,6 +23,7 @@ import importlib.util
 import pathlib
 import py_compile
 import sys
+import types
 from enum import Enum
 from types import SimpleNamespace as NS
 
@@ -57,15 +58,18 @@ EXPECTED_MODULES = {
     "glm5_next",
     "glm5_next_indexer",
     "glm5_next_mtp",
+    "kimi_k25_processor",
     "kimi_k3",
     "kimi_k3_dsa_indexer",
     "llama4",
     "minimax_m3",
     "minimax_m3_msa",
+    "minimax_m3_ops",
     "moe_marlin_gate",
     "qwen3_fused_quant",
     "qwen3_moe",
     "qwen3_next",
+    "qwen4_exp_mega_moe",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
     "step5_dsa_backend",
@@ -84,6 +88,44 @@ def _patch_module_files() -> list[pathlib.Path]:
     )
 
 
+def _patch_module_files_in_package_order() -> list[pathlib.Path]:
+    """The models/ files in the order their package applies them.
+
+    The package imports ``deepseek_v41_int8`` before ``deepseek_v4`` on purpose
+    (see the comment there): V4.1's ``common.ops`` re-exports V4's indexer query
+    quantizer, so the V4.1 patch must capture that alias before the V4 patch
+    replaces it. Loading alphabetically breaks the ordering and trips the
+    double-patch guard. Files the package does not import itself (loaded by
+    the parent enhancement package) follow in sorted order.
+    """
+    tree = ast.parse((MODELS_PATCH_DIR / "__init__.py").read_text())
+    ordered = [
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "vllm_sail.patch.enhancement.models"
+        for alias in node.names
+    ]
+    on_disk = _patch_module_files()
+    by_name = {path.stem: path for path in on_disk}
+    unknown = sorted(set(ordered) - set(by_name))
+    assert not unknown, f"models/__init__.py imports unknown modules {unknown}"
+    return [by_name[name] for name in ordered] + [
+        path for path in on_disk if path.stem not in ordered
+    ]
+
+
+def _namespace_package(name: str, directory: pathlib.Path):
+    """A package module with only ``__path__``: its ``__init__`` never runs."""
+    package = types.ModuleType(name)
+    package.__path__ = [str(directory)]
+    package.__package__ = name
+    package.__spec__ = importlib.util.spec_from_loader(
+        name, loader=None, is_package=True
+    )
+    return package
+
+
 def _patch_calls(tree: ast.AST) -> list[ast.Call]:
     calls = []
     for node in ast.walk(tree):
@@ -93,6 +135,20 @@ def _patch_calls(tree: ast.AST) -> list[ast.Call]:
         if isinstance(func, ast.Name) and func.id == "patch":
             calls.append(node)
         elif isinstance(func, ast.Attribute) and func.attr == "patch":
+            calls.append(node)
+    return calls
+
+
+def _registration_calls(tree: ast.AST) -> list[ast.Call]:
+    """@patch providers plus module-style ``PatchRecord`` registrations."""
+    calls = _patch_calls(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "PatchRecord":
+            calls.append(node)
+        elif isinstance(func, ast.Attribute) and func.attr == "PatchRecord":
             calls.append(node)
     return calls
 
@@ -129,6 +185,21 @@ def test_all_expected_patch_modules_exist() -> None:
     )
 
 
+def test_package_order_keeps_v41_int8_ahead_of_the_v4_patch() -> None:
+    """The isolated-load order mirrors models/__init__.py, not the alphabet.
+
+    V4.1's ``common.ops`` re-exports V4's indexer query quantizer, so the
+    V4.1 INT8 patch must capture that alias before the V4 patch replaces it.
+    Alphabetical loading (``deepseek_v4`` < ``deepseek_v41_int8``) trips the
+    double-patch guard in ``installed_model_patches``.
+    """
+    paths = _patch_module_files_in_package_order()
+    names = [path.stem for path in paths]
+    assert set(names) == {path.stem for path in _patch_module_files()}
+    assert len(names) == len(set(names))
+    assert names.index("deepseek_v41_int8") < names.index("deepseek_v4")
+
+
 def test_patch_modules_compile_on_bare_cpu() -> None:
     for path in _patch_module_files():
         py_compile.compile(str(path), doraise=True)
@@ -140,8 +211,8 @@ def test_every_patch_has_well_formed_metadata() -> None:
     for path in _patch_module_files():
         tree = ast.parse(path.read_text(), filename=str(path))
         constants = _module_constants(tree)
-        calls = _patch_calls(tree)
-        assert calls, f"{path.name} contains no @patch call"
+        calls = _registration_calls(tree)
+        assert calls, f"{path.name} contains no @patch or PatchRecord registration"
         for call in calls:
             keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg}
             for field in REQUIRED_METADATA:
@@ -264,6 +335,8 @@ def installed_model_patches():
     # patches, and loading in isolation keeps this fixture independent of
     # unrelated patch failures. (The former clean-upstream forward_ppu
     # collision that also motivated this is fixed in the patch framework.)
+    # Loading follows the package's own import order: some modules must
+    # capture an upstream alias before another patch replaces it.
     import uuid
 
     from vllm_sail.patch.utils import PATCH_REGISTRY
@@ -278,7 +351,17 @@ def installed_model_patches():
 
     registry_before = len(PATCH_REGISTRY)
     loaded = []
-    for path in _patch_module_files():
+    # An isolated module may import a sibling enhancement submodule (e.g.
+    # kimi_k3_dsa_indexer imports vllm_sail.patch.enhancement.dsa_indexer_gate).
+    # Without a parent in sys.modules that import executes the package
+    # __init__, i.e. the whole patch chain, over the patches loaded here.
+    # Stand-in packages with only __path__ resolve the one file instead.
+    for parent, directory in (
+        ("vllm_sail.patch.enhancement", MODELS_PATCH_DIR.parent),
+        ("vllm_sail.patch.enhancement.models", MODELS_PATCH_DIR),
+    ):
+        sys.modules.setdefault(parent, _namespace_package(parent, directory))
+    for path in _patch_module_files_in_package_order():
         name = f"vllm_sail_model_patch_test_{path.stem}_{uuid.uuid4().hex[:8]}"
         spec = importlib.util.spec_from_file_location(name, path)
         assert spec is not None and spec.loader is not None
@@ -308,6 +391,7 @@ _EXPECTED_TARGETS = {
     "vllm.model_executor.models.deepseek_v2.init_indexer_wk_weights_proj",
     "vllm.model_executor.models.deepseek_v2.Indexer.process_weights_after_loading",
     "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls",
+    "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator.capture",
     (
         "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner."
         "_overlap_allreduce_tail"
@@ -336,6 +420,7 @@ _EXPECTED_TARGETS = {
     "vllm.model_executor.models.qwen3_moe.Qwen3MoeModel.__init__",
     "vllm.model_executor.models.qwen3_next.th_nvtx_range_push",
     "vllm.model_executor.models.qwen3_next.th_nvtx_range_pop",
+    "vllm.models.qwen4_exp.nvidia.mega_moe.Qwen4ExpMegaMoEExperts",
     "vllm.models.qwen4_exp.nvidia.qsa.Qwen4ExpQSAImpl.__init__",
     "vllm.models.qwen4_exp.nvidia.qsa.Qwen4ExpQSAImpl.forward",
     "vllm.models.qwen4_exp.common.qsa_indexer.QSACompressedKeyCache.__init__",
@@ -443,46 +528,6 @@ def test_kimi_k3_quantized_up_proj_forces_tier_one(
 
 
 @pytest.mark.requires_runtime
-def test_kimi_k3_megamoe_owes_shared_reduction_only_without_sequence_parallel(
-    installed_model_patches, monkeypatch
-) -> None:
-    """Only the eager MegaMoE path with TP-sharded shared experts owes a sum."""
-    from types import SimpleNamespace
-
-    from vllm.platforms import current_platform
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    monkeypatch.setattr(type(current_platform), "is_ppu", lambda self=None: True)
-    # The upstream initializer builds the whole MoE layer; the flag logic below
-    # only needs the attributes it publishes.
-    monkeypatch.setattr(patch_module, "_upstream_moe_init", lambda self, *a, **k: None)
-
-    def flag(**overrides):
-        transform = SimpleNamespace()
-        moe = SimpleNamespace(
-            routed_output_transform=transform,
-            use_mega_moe=True,
-            tp_size=8,
-            use_sequence_parallel=False,
-        )
-        for name, value in overrides.items():
-            setattr(moe, name, value)
-        patch_module.moe_init(moe)
-        return getattr(transform, "_mega_shared_partial", None)
-
-    # Pipeline parallelism disables sequence parallelism, so the shared expert
-    # falls back to a TP-sharded down_proj whose partial nobody sums.
-    assert flag() is True
-    # Sequence parallelism replicates the shared expert: no collective is owed.
-    assert flag(use_sequence_parallel=True) is False
-    # A single TP rank holds the whole expert, so its output is already complete.
-    assert flag(tp_size=1) is False
-    # Every other backend runs the shared expert through a MoERunner tail.
-    assert flag(use_mega_moe=False) is None
-
-
-@pytest.mark.requires_runtime
 def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
     installed_model_patches, monkeypatch
 ) -> None:
@@ -528,9 +573,6 @@ def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
     assert keyword_moe._moe_sequence_parallel is True
     assert calls[-1][1]["use_sequence_parallel"] is True
     assert calls[-1][1]["run_gemm_rs_ar"] is False
-    # Replicated (or internally AG/RS-sharded) SP shared experts need no AR of
-    # partials belonging to different token shards.
-    assert keyword_moe.routed_output_transform._mega_shared_partial is False
 
     positional_moe = SimpleNamespace()
     patch_module.moe_init(positional_moe, object(), config, None, "", 0, False, True)
@@ -553,7 +595,7 @@ def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
     assert calls[-1][1]["use_sequence_parallel"] is True
     assert calls[-1][1]["run_gemm_rs_ar"] is True
 
-    # Explicit opt-out preserves the original initializer and shared-partial repair.
+    # Explicit opt-out preserves the upstream initializer arguments.
     monkeypatch.setenv("VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL", "0")
     config.parallel_config.pipeline_parallel_size = 2
     baseline_moe = SimpleNamespace()
@@ -566,7 +608,6 @@ def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
     assert baseline_moe._moe_sequence_parallel is False
     assert calls[-1][1]["use_sequence_parallel"] is False
     assert calls[-1][1]["run_gemm_rs_ar"] is True
-    assert baseline_moe.routed_output_transform._mega_shared_partial is True
 
 
 @pytest.mark.requires_runtime
@@ -648,64 +689,90 @@ def test_kimi_k3_moe_forward_disabled_delegates_without_collectives(
     assert KimiMoE.forward(moe, object()) is expected
 
 
-@pytest.mark.requires_runtime
-def test_kimi_k3_megamoe_sums_shared_partial_before_the_epilogue(
-    installed_model_patches, monkeypatch
-) -> None:
-    """The flagged shared output is all-reduced before the residual epilogue."""
-    from types import SimpleNamespace
+def test_kimi_k3_megamoe_uses_already_reduced_shared_residual() -> None:
+    def unexpected_reduction(tensor):
+        raise AssertionError("the eager shared expert already reduced its output")
 
-    from vllm.models.kimi_k3.nvidia.model import KimiRoutedOutputTransform
-    from vllm.platforms import current_platform
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
+    transform_forward = function(
+        "vllm_sail/patch/enhancement/models/kimi_k3.py",
+        "transform_forward",
+        {
+            "current_platform": NS(is_ppu=lambda: True),
+            "UnquantizedLinearMethod": type("UnquantizedLinearMethod", (), {}),
+            "tensor_model_parallel_all_reduce": unexpected_reduction,
+        },
+    )
 
     class UpProj:
-        # Anything but UnquantizedLinearMethod takes the layer-GEMM branch, so
-        # the epilogue below runs without touching a real weight.
         quant_method = object()
 
         def __call__(self, hidden_states):
             return hidden_states, None
 
-    class Residual:
-        def __init__(self) -> None:
-            self.added: list[object] = []
+    added = []
+    residual = NS()
 
-        def add_(self, value):
-            self.added.append(value)
-            return self
+    def add(value):
+        added.append(value)
+        return residual
 
-    reduced = []
+    residual.add_ = add
+    transform = NS(norm=None, up_proj=UpProj(), _mega_shared_partial=True)
+    assert transform_forward(transform, "routed", residual) is residual
+    assert added == ["routed"]
 
-    def fake_all_reduce(tensor):
-        reduced.append(tensor)
-        return tensor
 
-    monkeypatch.setattr(
-        patch_module, "tensor_model_parallel_all_reduce", fake_all_reduce
+_LOW_LATENCY_TARGET = "vllm.models.kimi_k3.nvidia.low_latency_gemm.low_latency_linear"
+
+
+@pytest.mark.requires_runtime
+def test_kimi_k3_low_latency_linear_patch_reaches_by_name_importers(
+    installed_model_patches,
+) -> None:
+    """The DSA/MLA raw-weight GEMMs go through the patched entry, not upstream.
+
+    Both consumers bind ``low_latency_linear`` by name at import, so the patch
+    has to land on the provider module *and* be recorded for every by-name
+    importer; consumers imported after the plugin (the serving case) resolve the
+    patched name from the provider.
+    """
+    import torch
+
+    from vllm.models.kimi_k3.nvidia import dsa, low_latency_gemm, mla
+    from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY, original_of
+
+    # Load the patch module in isolation, like the fixture does for models/:
+    # importing it through the enhancement package would re-run the whole chain
+    # over patches the fixture already installed and trip the double-patch
+    # guard. Publishing it under its real name keeps a later full-chain import
+    # from executing it twice.
+    dense = sys.modules.get("vllm_sail.patch.enhancement.dense")
+    if dense is None:
+        dense = load_patch("vllm_sail/patch/enhancement/dense.py")
+        sys.modules["vllm_sail.patch.enhancement.dense"] = dense
+
+    installed = low_latency_gemm.low_latency_linear
+    assert installed is dense.low_latency_linear
+    assert getattr(installed, PATCH_MARKER, None) is not None
+    original = original_of(installed, _LOW_LATENCY_TARGET)
+    assert original.__module__ == "vllm.models.kimi_k3.nvidia.low_latency_gemm"
+    assert dsa.low_latency_linear is installed
+    assert mla.low_latency_linear is installed
+
+    targets = {record.target for record in PATCH_REGISTRY}
+    assert {
+        _LOW_LATENCY_TARGET,
+        "vllm.models.kimi_k3.nvidia.dsa.low_latency_linear",
+        "vllm.models.kimi_k3.nvidia.mla.low_latency_linear",
+    } <= targets
+
+    # Ineligible operands keep upstream behaviour end to end. FP32 is rejected by
+    # the gate on every host, so this never reaches the DeepGEMM op.
+    x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    weight = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    torch.testing.assert_close(
+        installed(x, weight), torch.nn.functional.linear(x, weight)
     )
-    monkeypatch.setattr(type(current_platform), "is_ppu", lambda self=None: True)
-
-    def run(flag):
-        transform = SimpleNamespace(norm=None, up_proj=UpProj())
-        if flag is not None:
-            transform._mega_shared_partial = flag
-        residual = Residual()
-        result = KimiRoutedOutputTransform.forward(transform, "routed", residual)
-        return residual, result
-
-    residual, result = run(True)
-    assert reduced == [residual]
-    assert result is residual
-    assert residual.added == ["routed"]
-
-    for flag in (False, None):
-        reduced.clear()
-        residual, result = run(flag)
-        assert reduced == []
-        assert result is residual
-        assert residual.added == ["routed"]
 
 
 @pytest.mark.requires_runtime
@@ -815,6 +882,52 @@ def test_marlin_gate_defaults_off_on_ppu(installed_model_patches, monkeypatch) -
     monkeypatch.delenv("VLLM_PPU_ENABLE_MOE_MARLIN", raising=False)
     with mock.patch.object(type(current_platform), "is_ppu", return_value=True):
         assert marlin_utils.check_moe_marlin_supports_config(object()) is False
+
+
+@pytest.mark.upstream_source
+def test_step5_fp16_joint_prepare_keeps_main_query_contract(upstream_source_root):
+    name = "qkv_indexer_norm_rope"
+    upstream = definition(
+        upstream_source_root / "vllm/models/step5/nvidia/ops/qkv_indexer_norm_rope.py",
+        name,
+    )
+    local = definition(MODELS_PATCH_DIR / "step5_indexer_fp16.py", name)
+    indexer_output = next(
+        node.value
+        for node in local.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "q"
+    )
+    dtype = next(arg for arg in indexer_output.keywords if arg.arg == "dtype")
+    assert ast.unparse(dtype.value) == "torch.float16"
+    dtype.value = ast.parse("torch.float8_e4m3fn", mode="eval").body
+    assert ast.dump(local) == ast.dump(upstream)
+
+
+def test_step5_native_prefill_accepts_the_single_group_planners_offsets():
+    native = object()
+    called = []
+    prepare = function(
+        "vllm_sail/patch/performance/step5_dsa_prefill.py",
+        "install.prepare",
+        {
+            "_NATIVE_PLAN": NS(get=lambda: True),
+            "_REFERENCE": NS(get=lambda: False),
+            "modern": NS(
+                candidate_reason=lambda *args: None,
+                NativePrefill=lambda *args, **kwargs: native,
+            ),
+            "envs": NS(VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION=False),
+            "original_prepare": lambda *args, **kwargs: called.append(kwargs),
+        },
+    )
+    args = (None, (64, 8, 192), "bf16", "m890", 64, object(), 256, 0.5)
+    assert prepare(*args, request_offsets=[0, 64], num_kv_groups=1) is native
+    assert not called
+    prepare(*args, request_offsets=[0, 64], num_kv_groups=2)
+    assert called[-1]["request_offsets"] == [0, 64]
+    assert called[-1]["num_kv_groups"] == 2
 
 
 @pytest.mark.requires_runtime
@@ -1140,6 +1253,66 @@ def _mock_is_ppu(platform, value: bool):
     from unittest import mock
 
     return mock.patch.object(type(platform), "is_ppu", return_value=value)
+
+
+def test_step5_direct_decode_modes_preserve_the_default_and_guard_mtp(monkeypatch):
+    from vllm_sail import envs
+
+    class Tensor:
+        is_cuda = True
+        device = "m890"
+
+        def __init__(self, shape, strides, dtype):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.strides = strides
+            self.dtype = dtype
+
+        def stride(self, dim):
+            return self.strides[dim]
+
+        def view(self, dtype):
+            return Tensor(self.shape, self.strides, dtype)
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: (self.name, grid, args[0].dtype, kwargs)
+
+    torch = NS(
+        Tensor=Tensor,
+        float16="half",
+        float32="fp32",
+        float8_e4m3fn="fp8",
+        uint8="byte",
+        cuda=NS(get_device_capability=lambda device: (8, 9)),
+    )
+    namespace = dict(torch=torch, current_platform=NS(is_ppu=lambda: True), envs=envs)
+    _load_step5_soft_bodies(["ByteFP8Launch", "DirectScoresLaunch"], namespace)
+    cls = namespace["DirectScoresLaunch"]
+    monkeypatch.setattr(
+        cls, "_resident_kernel", staticmethod(lambda: Kernel("resident"))
+    )
+    args = [None] * 30
+    args[:3] = (
+        Tensor((32, 1, 8, 256), (2048, 2048, 256, 1), "fp8"),
+        Tensor((32, 1, 8), (8, 8, 1), "fp32"),
+        Tensor((32, 8, 256), (2048, 256, 1), "byte"),
+    )
+    args[23] = 8192
+    args[25:30] = [8, 128, 2, 1, 4]
+    launch = cls(Kernel("upstream"), Kernel("software"), (0,))[(2, 32)]
+
+    monkeypatch.delenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", raising=False)
+    assert launch(*args) == ("software", (2, 32), "byte", {})
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v1")
+    assert launch(*args) == ("resident", (64,), "byte", {})
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v2")
+    assert launch(*args) == ("resident", (2, 32), "byte", {"GUARD_MTP": True})
+    args[29] = 2
+    assert launch(*args) == ("software", (2, 32), "byte", {})
 
 
 def _no_module(name: str):

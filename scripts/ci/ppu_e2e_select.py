@@ -28,6 +28,7 @@ keeping both runs.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,7 @@ REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 NEUTRAL_COMPANION_PREFIXES = (
     "docs/",
@@ -43,12 +45,16 @@ NEUTRAL_COMPANION_PREFIXES = (
     "LICENSES/",
     ".agents/",
     "tests/ut/",
+    "tests/ut/fixtures/",
 )
 NEUTRAL_COMPANION_FILES = frozenset(
     {
         ".github/CODEOWNERS",
         ".github/SECURITY.md",
         ".github/pull_request_template.md",
+        ".github/release.yml",
+        ".github/workflows/notify-ci-authorized.yml",
+        ".github/workflows/recipe-validate.yaml",
         ".gitignore",
         ".pre-commit-config.yaml",
         "AGENTS.md",
@@ -61,10 +67,47 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "benchmarks/README.md",
         "benchmarks/kernels/fusedmoe_tuning_tools/README.md",
         "codecov.yml",
+        "scripts/ci/ppu_notify_nightly.py",
+        "scripts/ci/ppu_notify_summary.py",
+        "tests/e2e/models/_golden/.gitignore",
+        "tests/e2e/models/_golden/.gitkeep",
         "tests/e2e/models/_golden/README.md",
+        "tests/e2e/models/_reports/.gitignore",
+        "tests/e2e/perf/baselines/.gitignore",
+        "tests/e2e/perf/baselines/.gitkeep",
         "tests/e2e/perf/baselines/README.md",
         "tests/ppu/AUTHORING.md",
         "tests/ppu/README.md",
+        "tests/ut/test_build_gate.py",
+        "tests/ut/test_build_ppu_pipeline.py",
+        "tests/ut/test_e2e_ppu_pipeline.py",
+        "tests/ut/test_envs.py",
+        "tests/ut/test_gsm8k_readiness.py",
+        "tests/ut/test_maintenance_tools.py",
+        "tests/ut/test_model_checkpoint_resolution.py",
+        "tests/ut/test_model_generation_sanity.py",
+        "tests/ut/test_model_golden_identity.py",
+        "tests/ut/test_model_sanity_runner.py",
+        "tests/ut/test_nightly_wheels_workflow.py",
+        "tests/ut/test_perf_baseline_cv.py",
+        "tests/ut/test_ppu_ci_command.py",
+        "tests/ut/test_ppu_ci_workflows.py",
+        "tests/ut/test_ppu_nightly_legacy_summary.py",
+        "tests/ut/test_ppu_notify_summary.py",
+        "tests/ut/test_ppu_ops_pipeline.py",
+        "tests/ut/test_ppu_ops_runner.py",
+        "tests/ut/test_ppu_ops_select.py",
+        "tests/ut/test_ppu_pr_nightly.py",
+        "tests/ut/test_ppu_recipe_provenance.py",
+        "tests/ut/test_ppu_runtime_container.py",
+        "tests/ut/test_ppu_sanity.py",
+        "tests/ut/test_ppu_wheel_manifest.py",
+        "tests/ut/test_pytest_collection.py",
+        "tests/ut/test_upgrade_sampling.py",
+        "tests/ut/test_upstream_post_merge.py",
+        "tests/ut/test_upstream_reuse_harness.py",
+        "tools/render_env_docs.py",
+        "vllm_sail/patch/README.md",
     }
 )
 _DP_EP_FILES = frozenset(
@@ -239,20 +282,55 @@ def build_accuracy_matrix(catalog: list, models: str) -> dict:
     return {"include": include}
 
 
+def _resolve_repo_file(
+    repo_root: Path, rel_path: Path, *, allow_missing: bool = False
+) -> Path:
+    if repo_root.is_symlink():
+        raise ValueError(f"repo_root must not be a symlink: {repo_root}")
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"repository path must be relative without '..': {rel_path}")
+    root_res = repo_root.resolve()
+    cur = repo_root
+    for part in rel_path.parts:
+        if not part or part == ".":
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink not allowed in repository path: {cur}")
+    if not allow_missing and not cur.is_file():
+        raise ValueError(f"repository file not found: {rel_path}")
+    resolved = cur.resolve() if cur.exists() else (cur.parent.resolve() / cur.name)
+    try:
+        common = os.path.commonpath([str(root_res), str(resolved)])
+    except ValueError as exc:
+        raise ValueError(f"repository path escapes repo_root: {rel_path}") from exc
+    if common != str(root_res) or resolved == root_res:
+        raise ValueError(f"repository path escapes repo_root: {rel_path}")
+    return cur
+
+
 def _recipe_entries(
     models: str,
     tier: str,
     *,
     hardware="zhenwu_m890",
     max_devices=None,
+    repo_root=None,
 ):
     if str(CI_DIR) not in sys.path:
         sys.path.insert(0, str(CI_DIR))
     import ppu_recipe
 
+    active_root = repo_root if repo_root is not None else REPO_ROOT
+    if active_root.is_symlink() or not active_root.is_dir():
+        raise ValueError(f"invalid repository root: {active_root}")
+
     if tier not in ppu_recipe.POLICY_TIERS:
         raise ValueError(f"unknown recipe tier {tier!r}")
-    policy_dir = REPO_ROOT / "tests" / "ppu" / "policy" / "models"
+    policy_rel_dir = Path("tests") / "ppu" / "policy" / "models"
+    policy_dir = active_root / policy_rel_dir
+    if policy_dir.is_symlink():
+        raise ValueError(f"symlink not allowed in repository path: {policy_dir}")
     policy_files = sorted(policy_dir.glob("*.yaml"))
     by_slug = {path.stem: path for path in policy_files}
     requested = [item.strip() for item in models.split(",") if item.strip()]
@@ -273,18 +351,21 @@ def _recipe_entries(
     )
     selected_keys = requested if requested else list(by_slug)
     for slug in selected_keys:
-        pol_path = by_slug[slug]
+        pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
+        if isinstance(pol_doc, dict) and isinstance(pol_doc.get("recipe"), str):
+            _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         ppu_recipe.validate_policy_structure(
-            pol_doc, context=str(pol_path), base_dir=REPO_ROOT
+            pol_doc, context=str(pol_path), base_dir=active_root
         )
         if tier not in pol_doc.get("tiers", {}):
             if requested:
                 raise ValueError(f"recipe policy {slug!r} has no tier {tier!r}")
             continue
-        rec_rel = Path(pol_doc["recipe"])
-        rec_path = rec_rel if rec_rel.is_absolute() else (REPO_ROOT / rec_rel)
-        resolved = ppu_recipe.resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
+        rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
+        resolved = ppu_recipe.resolve_recipe(
+            rec_path, policy_path=pol_path, base_dir=active_root, tier=tier
+        )
         incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
             resolved, hardware=hardware, max_devices=eff_max_devices
         )
@@ -295,9 +376,10 @@ def _recipe_entries(
         yield (
             {
                 "key": slug,
-                "policy_path": pol_path.relative_to(REPO_ROOT).as_posix(),
-                "recipe_path": rec_path.relative_to(REPO_ROOT).as_posix(),
+                "policy_path": pol_path.relative_to(active_root).as_posix(),
+                "recipe_path": rec_path.relative_to(active_root).as_posix(),
                 "variant": resolved["variant"],
+                "hardware": resolved["hardware"],
                 "model_id": resolved["hf_model_id"],
                 "golden_model_key": resolved["golden_model_key"],
                 "ppu_count": int(resolved["ppu_count"]),
@@ -361,12 +443,13 @@ def _uses_dp_ep(resolved: dict) -> bool:
 
 
 def _probe_targets_policy(
-    probe_path: str, slug: str, pol_doc: dict, recipe_path: str
+    probe_path: str, slug: str, pol_doc: dict, recipe_path: str, *, repo_root=None
 ) -> bool:
     stem = Path(probe_path).stem
     if stem == slug or stem.startswith(slug + "-"):
         return True
-    full_probe = REPO_ROOT / probe_path
+    active_root = repo_root if repo_root is not None else REPO_ROOT
+    full_probe = _resolve_repo_file(active_root, Path(probe_path), allow_missing=True)
     if full_probe.is_file():
         try:
             import ppu_recipe
@@ -385,7 +468,7 @@ def _probe_targets_policy(
 
 
 def _is_asset_touched(
-    entry: dict, pol_doc: dict, resolved: dict, substantive: set
+    entry: dict, pol_doc: dict, resolved: dict, substantive: set, *, repo_root=None
 ) -> bool:
     slug = entry["key"]
     rec_rel = entry["recipe_path"]
@@ -397,7 +480,7 @@ def _is_asset_touched(
             if f"tests/e2e/models/_golden/accuracy_{gkey}_{chip}.json" in substantive:
                 return True
     return any(
-        _probe_targets_policy(path, slug, pol_doc, rec_rel)
+        _probe_targets_policy(path, slug, pol_doc, rec_rel, repo_root=repo_root)
         for path in substantive
         if path.startswith("tests/ppu/policy/probes/")
         and path.endswith((".yaml", ".yml"))
@@ -433,13 +516,23 @@ def build_recipe_matrix(
     changed_files=None,
     include_all: bool = False,
     pr_default: bool = False,
+    repo_root=None,
 ) -> dict:
     """Select policies for the tier, applying fast_sanity pr_default and PR path pruning."""
+    active_root = repo_root if repo_root is not None else REPO_ROOT
+    if active_root.is_symlink() or not active_root.is_dir():
+        raise ValueError(f"invalid repository root: {active_root}")
     if models.strip() == "all":
         models = ""
         include_all = True
     runnable = list(
-        _recipe_entries(models, tier, hardware=hardware, max_devices=max_devices)
+        _recipe_entries(
+            models,
+            tier,
+            hardware=hardware,
+            max_devices=max_devices,
+            repo_root=active_root,
+        )
     )
     prune_for_pr = pr_default or changed_files is not None
     if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
@@ -452,13 +545,16 @@ def build_recipe_matrix(
 
     include = []
     for entry, _, resolved in runnable:
-        pol_doc = ppu_recipe._load_yaml(REPO_ROOT / entry["policy_path"])
+        pol_path = _resolve_repo_file(active_root, Path(entry["policy_path"]))
+        pol_doc = ppu_recipe._load_yaml(pol_path)
         is_pr_default = pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
         if not substantive:
             if is_pr_default:
                 include.append(entry)
             continue
-        asset_hit = _is_asset_touched(entry, pol_doc, resolved, substantive)
+        asset_hit = _is_asset_touched(
+            entry, pol_doc, resolved, substantive, repo_root=active_root
+        )
         if asset_only:
             if asset_hit:
                 include.append(entry)
@@ -534,7 +630,9 @@ def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
         pr_default = False
+        hardware = "zhenwu_m890"
         changed_files = None
+        repo_root = None
         positionals = []
         idx = 1
         while idx < len(argv):
@@ -545,12 +643,28 @@ def main(argv: list) -> int:
             elif token == "--pr-default":
                 pr_default = True
                 idx += 1
+            elif token == "--hardware":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--hardware requires a hardware target or 'all'")
+                target = argv[idx + 1]
+                if (
+                    target != "all"
+                    and target not in SINGLE_NODE_MAX_DEVICES_BY_HARDWARE
+                ):
+                    raise ValueError(f"unknown hardware target: {target!r}")
+                hardware = None if target == "all" else target
+                idx += 2
             elif token == "--changed-files-file":
                 if idx + 1 >= len(argv):
                     raise ValueError("--changed-files-file requires a file path")
                 changed_files = (
                     Path(argv[idx + 1]).read_text(encoding="utf-8").splitlines()
                 )
+                idx += 2
+            elif token == "--repo-root":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--repo-root requires a directory path")
+                repo_root = Path(argv[idx + 1])
                 idx += 2
             elif token.startswith("-"):
                 raise ValueError(f"unknown --recipes option: {token!r}")
@@ -564,9 +678,11 @@ def main(argv: list) -> int:
         recipe_matrix = build_recipe_matrix(
             models,
             tier=tier,
+            hardware=hardware,
             changed_files=changed_files,
             include_all=include_all,
             pr_default=pr_default,
+            repo_root=repo_root,
         )
         print(f"recipe_matrix={json.dumps(recipe_matrix, separators=(',', ':'))}")
         return 0

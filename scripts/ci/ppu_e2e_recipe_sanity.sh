@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Container entrypoint for recipe fast_sanity / model_sanity verification.
+# Container entrypoint for recipe verification and lightweight performance regression.
 set -Eeuo pipefail
 
 CI_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,7 +37,6 @@ PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
 mkdir -p "${RESULTS_DIR}"
 RESULTS_DIR="$(cd -- "${RESULTS_DIR}" && pwd)"
 rm -f -- "${RESULTS_DIR}/provenance.json" "${RESULTS_DIR}/runtime-fingerprint.json"
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
 
 export PPU_RECIPE_PHASE_FILE="${RESULTS_DIR}/recipe-phase.txt"
 record_phase() {
@@ -82,10 +81,12 @@ from pathlib import Path
 ) = sys.argv[1:]
 if not re.fullmatch(r"[0-9a-f]{40}", checkout):
     raise SystemExit("Recipe provenance requires exact checkout commit SHA")
-if tier not in {"fast_sanity", "model_sanity"} or require_pr not in {"true", "false"}:
+if tier not in {"fast_sanity", "model_sanity", "light_perf"} or require_pr not in {"true", "false"}:
     raise SystemExit("Invalid recipe tier or PR artifact mode")
 if skip_wheel_install not in {"true", "false"}:
     raise SystemExit("Invalid skip wheel install mode")
+if tier == "light_perf" and (require_pr == "true" or skip_wheel_install == "true"):
+    raise SystemExit("Lightweight performance regression requires exact SAIL and vLLM wheels")
 if image_digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", image_digest):
     raise SystemExit("Invalid runtime image digest")
 if image_id and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
@@ -174,6 +175,10 @@ try:
     if manifest is not None:
         provenance["commits"] = {name: manifest["commits"][name] for name in ("vllm", "vllm-sail")}
         provenance["wheels"] = manifest["wheels"]
+    if tier == "light_perf":
+        provenance["runner_sources"].append(
+            source_record("scripts/ci/ppu_recipe_light_perf.py")
+        )
     if image_digest:
         provenance["runtime_image_digest"] = image_digest
     if image_id:
@@ -194,9 +199,13 @@ if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
 fi
 
 record_phase runtime_dependencies
+image_stack="/tmp/ppu-recipe-image-stack.json"
+if [[ "${TIER}" == "light_perf" ]]; then
+    image_stack="${RESULTS_DIR}/image-stack.json"
+fi
 export PIP_CONSTRAINT="/tmp/ppu-recipe-image-constraints.txt"
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" capture \
-    --sdk /usr/local/PPU_SDK --output "/tmp/ppu-recipe-image-stack.json" \
+    --sdk /usr/local/PPU_SDK --output "${image_stack}" \
     --constraints "${PIP_CONSTRAINT}"
 if [[ "${TIER}" == "model_sanity" ]]; then
     numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"
@@ -212,19 +221,25 @@ if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
         ppu_ci_install_wheel_dependency transformers ''
     if [[ "${TIER}" == "model_sanity" ]]; then
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 elif [[ "${TIER}" == "model_sanity" ]]; then
     if ! python -c 'from evalscope import TaskConfig, run_task' >/dev/null 2>&1; then
+        # shellcheck source=scripts/ci/ppu_ci_deps.sh
+        source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 fi
 
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" verify \
-    --sdk /usr/local/PPU_SDK --output "/tmp/ppu-recipe-image-stack.json"
+    --sdk /usr/local/PPU_SDK --output "${image_stack}"
+
+# Clear cluster/runner HTTP(S) proxies after online dependency installation so
+# local vLLM serve probes and EvalScope loopback traffic never traverse a proxy.
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
 
 cd /tmp
 unset PYTHONPATH
@@ -303,15 +318,34 @@ if provenance_path.is_file() and not provenance_path.is_symlink():
 PY
 
 record_phase model_cache_check
-python - "${MODEL_ID}" <<'PY'
+if [[ "${TIER}" == "light_perf" && "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" && -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
+    test -r "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT}/config.json"
+else
+    python - "${MODEL_ID}" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
 
 snapshot_download(repo_id=sys.argv[1], local_files_only=True)
 PY
+fi
 
 record_phase recipe_validation
 python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-parser
+
+if [[ "${TIER}" == "light_perf" ]]; then
+    record_phase light_perf_measurement
+    capture_args=()
+    if [[ "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" ]]; then
+        capture_args+=(--capture-baseline)
+        if [[ -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
+            capture_args+=(--local-checkpoint "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT}")
+        fi
+    fi
+    exec python "${ROOT_DIR}/scripts/ci/ppu_recipe_light_perf.py" run \
+        --recipe "${ROOT_DIR}/${RECIPE_PATH}" --policy "${ROOT_DIR}/${POLICY_PATH}" \
+        --results-dir "${RESULTS_DIR}/results" --image-stack "${image_stack}" \
+        "${capture_args[@]}"
+fi
 
 runner_args=(
     --recipe "${ROOT_DIR}/${RECIPE_PATH}"

@@ -68,10 +68,13 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
         "venv",
     }
 )
-POLICY_TIERS = frozenset({"fast_sanity", "model_sanity", "nightly", "release"})
+POLICY_TIERS = frozenset(
+    {"fast_sanity", "model_sanity", "light_perf", "nightly", "release"}
+)
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -456,7 +459,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
@@ -3781,6 +3784,11 @@ def _resolve_recipe_from_doc(
         explicit_hardware=var_blk.get("hardware"),
     )
 
+    if tier == "light_perf":
+        eff_cache = "disabled"
+        eff_dummy = True
+        eff_layers = None
+
     ordered: list[tuple[str, str | None, bool]] = []
     server_env: dict[str, str] = {}
     unset_env: set[str] = set()
@@ -3965,6 +3973,10 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
+    if tier == "light_perf" and (
+        dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
+    ):
+        raise ValidationError("The light_perf prefill policy requires a TP recipe")
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -4064,6 +4076,7 @@ def resolve_recipe(
     recipe_path: Path,
     *,
     policy_path: Path | None = None,
+    base_dir: Path | None = None,
     tier: str | None = None,
     variant: str | None = None,
     hardware: str | None = None,
@@ -4087,7 +4100,11 @@ def resolve_recipe(
     policy: dict[str, Any] | None = None
     if policy_path is not None:
         policy = _load_yaml(policy_path)
-        validate_policy_structure(policy, context=str(policy_path), base_dir=REPO_ROOT)
+        validate_policy_structure(
+            policy,
+            context=str(policy_path),
+            base_dir=base_dir if base_dir is not None else REPO_ROOT,
+        )
 
     return _resolve_recipe_from_doc(
         recipe,
@@ -5090,6 +5107,41 @@ def _validate_stage_cache_rules(
                 )
 
 
+def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
+    fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
+    _check_keys(
+        groups,
+        allowed={"prefill"},
+        required={"prefill"},
+        context=context,
+    )
+    names = set()
+    for group, raw in groups.items():
+        label = f"{context}.groups.{group}"
+        config = _check_keys(
+            raw,
+            allowed=fields,
+            required=fields,
+            context=label,
+        )
+        for key in config.keys() - {"cases"}:
+            if type(config[key]) is not int or config[key] < 1:
+                raise ValidationError(f"{label}.{key} must be a positive integer")
+        cases = _check_str_list(config["cases"], context=f"{label}.cases")
+        if not cases:
+            raise ValidationError(f"{label}.cases must not be empty")
+        for case in cases:
+            name, sep, shape = case.partition("=")
+            if (
+                not re.fullmatch(r"[a-z0-9_]{1,64}", name)
+                or not sep
+                or not shape
+                or name in names
+            ):
+                raise ValidationError(f"{label}: expected unique NAME=SHAPE cases")
+            names.add(name)
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -5201,6 +5253,25 @@ def validate_policy_structure(
                 f"{context}.replaces_legacy_cases requires tiers.model_sanity"
             )
     if tiers:
+        if "light_perf" in tiers:
+            light_perf_context = f"{context}.tiers.light_perf"
+            light_perf = _check_keys(
+                tiers["light_perf"],
+                allowed={"groups"},
+                required={"groups"},
+                context=light_perf_context,
+            )
+            if recipe_path is None:
+                raise ValidationError(f"{light_perf_context} requires a recipe")
+            _validate_light_perf_groups(
+                light_perf["groups"], context=light_perf_context
+            )
+            resolve_recipe(
+                recipe_path,
+                tier="light_perf",
+                variant=policy_variant,
+                hardware=policy["hardware"],
+            )
         if "fast_sanity" in tiers:
             fs = _check_keys(
                 tiers["fast_sanity"],
@@ -5974,6 +6045,94 @@ def _format_catalog_gate_tiers(tiers: Sequence[str]) -> str:
     return ", ".join(_md_code(t) for t in ordered)
 
 
+def model_sanity_has_accuracy_golden(
+    policy: Mapping[str, Any], resolved: Mapping[str, Any]
+) -> bool:
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    if (policy.get("accuracy_gate") or {}).get("method") != "golden_band" or not any(
+        stage["kind"] == "evalscope" for stage in stages
+    ):
+        return False
+
+    repo_root = str(REPO_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
+    return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
+
+
+def _render_ci_coverage_summary(
+    catalog_gates: Mapping[tuple[str, str, str, str | None], set[str]],
+) -> list[str]:
+    hardware_names = {"zhenwu_810e": "Zhenwu 810E", "zhenwu_m890": "Zhenwu M890"}
+    by_hardware: dict[str, list[set[str]]] = {}
+    for (_, _, hardware, _), gates in catalog_gates.items():
+        by_hardware.setdefault(hardware, []).append(gates)
+
+    rows: list[list[str]] = []
+    example: list[str] = []
+    hard_gate_lanes = {"PR core", "nightly_golden"}
+    for hardware, combinations in [
+        *sorted(by_hardware.items()),
+        ("Total", list(catalog_gates.values())),
+    ]:
+        pr_core = sum("PR core" in gates for gates in combinations)
+        pr_on_change = sum("PR on-change" in gates for gates in combinations)
+        nightly_golden = sum("nightly_golden" in gates for gates in combinations)
+        hard_gated = sum(bool(gates & hard_gate_lanes) for gates in combinations)
+        total = len(combinations)
+        hard_gate_rate = hard_gated / total if total else 0.0
+        rows.append(
+            [
+                hardware_names.get(hardware, hardware),
+                str(total),
+                str(pr_core),
+                str(pr_on_change),
+                str(nightly_golden),
+                f"{hard_gated} ({hard_gate_rate:.1%})",
+                str(sum(not gates for gates in combinations)),
+            ]
+        )
+        if hardware == "zhenwu_m890":
+            overlap = pr_core + nightly_golden - hard_gated
+            example = [
+                "",
+                f"For Zhenwu M890, **{pr_core} PR core + {nightly_golden} Nightly with golden"
+                f" − {overlap} in both = {hard_gated} hard-gated** out of {total} ({hard_gate_rate:.1%}).",
+            ]
+            if pr_on_change:
+                on_change_with_gate = sum(
+                    "PR on-change" in gates and bool(gates & hard_gate_lanes)
+                    for gates in combinations
+                )
+                on_change_with_nightly = sum(
+                    {"PR on-change", "nightly_golden"} <= gates
+                    for gates in combinations
+                )
+                example.append(
+                    f"The {pr_on_change} PR on-change combinations include"
+                    f" **{on_change_with_gate} with a hard gate** ({on_change_with_nightly} via Nightly) and"
+                    f" **{pr_on_change - on_change_with_gate} with conditional PR coverage only**."
+                )
+    return (
+        _render_md_table(
+            [
+                "Hardware",
+                "Defined",
+                "PR core",
+                "PR on-change",
+                "Nightly with golden",
+                "Hard-gated",
+                "Static only",
+            ],
+            rows,
+        )
+        + example
+    )
+
+
 def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
@@ -5999,12 +6158,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
         pr_mode = (
             "PR core"
             if pol_doc.get("tiers", {}).get("fast_sanity", {}).get("pr_default", True)
             else "PR on-change"
         )
+        gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -6032,7 +6191,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("model_sanity")
+        gates = gate_tiers_by_key.setdefault(gate_key, set())
+        gates.add("model_sanity")
+        if model_sanity_has_accuracy_golden(pol_doc, resolved):
+            gates.add("nightly_golden")
         replaces_text = (
             ", ".join(_md_code(case_id) for case_id in replaces)
             if replaces
@@ -6058,6 +6220,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     catalog_rows: list[list[str]] = []
+    catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}
     recipes_root = REPO_ROOT / "tests" / "ppu" / "recipes"
     if recipes_root.is_dir():
         recipe_files = sorted(
@@ -6080,7 +6243,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     item["hardware"],
                     preset_name,
                 )
-                tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
+                gates = gate_tiers_by_key.get(gate_key, set())
+                catalog_gates[gate_key] = gates
                 preset_cell = (
                     _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
@@ -6090,7 +6254,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
-                        _format_catalog_gate_tiers(tiers),
+                        _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
                             resolved["flags"],
                             resolved["server_env"],
@@ -6127,15 +6291,27 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "# PPU Recipe CI Matrix",
         "",
-        "This document is generated from `tests/ppu/recipes/`, `tests/ppu/policy/models/`,",
-        "and `scripts/ci/ppu_e2e_models.json` using the same selector logic as GitHub Actions.",
+        "This document uses the GitHub Actions selector with `tests/ppu/recipes/`,",
+        "`tests/ppu/policy/models/`, `tests/e2e/models/_golden/`, and `scripts/ci/ppu_e2e_models.json`.",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
+        "",
+        "## CI Coverage Summary",
+        "",
+        "Each combination is a recipe, hardware, variant, and preset.",
+        "",
+        "- **PR core** is the default `fast_sanity` selection for a general code PR (`pr_default: true`). PRs that change only Recipe, policy, golden, or probe files select the affected policies.",
+        "- **PR on-change** (`pr_default: false`) is selected when its Recipe, policy, golden, probe, model code, or applicable shared DP/EP code changes. Explicit selection or `ready-run-all-tests` can also include it.",
+        "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. An on-change combination contributes when it also has one of those gates.",
+        "- **Static only** counts combinations with catalog validation only.",
+        "",
+        "These counts describe configured Recipe CI. Legacy accuracy cases appear below.",
+        "",
+        *_render_ci_coverage_summary(catalog_gates),
         "",
         "## Configuration Resolution Rules",
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **PR default tiering in `fast_sanity`**: Policies with `tiers.fast_sanity.pr_default: true` (default, labeled `PR core`) run on general code PRs; derived policies with `pr_default: false` (`PR on-change`) wake up when their recipe/policy/golden/probe or model-specific code changes, when explicitly requested, or when `ready-run-all-tests` is set. Recipe/policy/golden/probe-only PRs prune unrelated models and run only the affected policies.",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `decode`, `decode_ep`, `dp_ep_low_latency`, or `pd_prefill`/`pd_decode`) are not applied unless explicitly selected by a policy or `--preset`.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
@@ -6671,7 +6847,9 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("resolve", help="Resolve a recipe into argv/env/digest")
     res.add_argument("--recipe", type=Path, required=True)
     res.add_argument("--policy", type=Path, default=None)
-    res.add_argument("--tier", choices=["fast_sanity", "model_sanity"], default=None)
+    res.add_argument(
+        "--tier", choices=["fast_sanity", "model_sanity", "light_perf"], default=None
+    )
     res.add_argument("--variant", default=None)
     res.add_argument("--hardware", default=None)
     res.add_argument("--preset", default=None)

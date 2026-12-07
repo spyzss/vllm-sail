@@ -1662,14 +1662,15 @@ def test_runner_fast_sanity_uses_policy_variant_and_null_layer_override(
 
 
 @pytest.mark.parametrize(
-    ("score", "failed_file", "counts", "failed_phase"),
+    ("score", "failed_file", "counts", "failed_phase", "bootstrap"),
     [
-        (0.9689, None, {}, None),
-        (0.9, None, {}, None),
-        (0.9689, "bench_c16.json", {"completed": 0, "failed": 32}, "measure"),
-        (0.9689, "bench_c16.json", {"completed": 31, "failed": 1}, "measure"),
-        (0.9689, "bench_c16.json", {"completed": 32}, "measure"),
-        (0.9689, "warmup_c16.json", {"completed": 7, "failed": 1}, "warmup"),
+        (0.9689, None, {}, None, False),
+        (0.9689, None, {}, None, True),
+        (0.9, None, {}, None, False),
+        (0.9689, "bench_c16.json", {"completed": 0, "failed": 32}, "measure", False),
+        (0.9689, "bench_c16.json", {"completed": 31, "failed": 1}, "measure", False),
+        (0.9689, "bench_c16.json", {"completed": 32}, "measure", False),
+        (0.9689, "warmup_c16.json", {"completed": 7, "failed": 1}, "warmup", False),
     ],
 )
 def test_runner_model_sanity_end_to_end_with_checked_in_policy(
@@ -1679,6 +1680,7 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
     failed_file: str | None,
     counts: dict[str, int],
     failed_phase: str | None,
+    bootstrap: bool,
 ) -> None:
     """Exercise run_model_sanity against checked-in GLM-5.3 recipe/policy and golden."""
     fake_proc = type("FakeProc", (), {"pid": 999999})()
@@ -1764,6 +1766,17 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
 
     monkeypatch.setattr(ppu_recipe_runner, "_run_vllm_bench", fake_bench)
 
+    if bootstrap:
+        monkeypatch.setattr(ppu_recipe_runner, "REPO_ROOT", tmp_path)
+        shutil.copytree(POLICY_DIR / "datasets", tmp_path / "tests/ppu/policy/datasets")
+        monkeypatch.setattr(
+            ppu_recipe_runner,
+            "_extract_per_question_evalscope",
+            lambda *a, **kw: {"status": "baseline_established", "count": 1319},
+        )
+        monkeypatch.setattr(
+            ppu_recipe_runner.importlib.metadata, "version", lambda _: "1.14.1"
+        )
     out_dir = tmp_path / "ms_out"
     res = ppu_recipe_runner.run_model_sanity(
         recipe_path=RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
@@ -1773,6 +1786,34 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
         queue_s=1.5,
         post_ready_sleep=0,
     )
+    if bootstrap:
+        from scripts.ci.ppu_recipe_candidate import validate
+
+        candidate = json.loads((out_dir / "gsm8k.pending-review.json").read_bytes())
+        assert res["status"] == "fail" and res["accuracy"]["golden_score"] is None
+        validate(candidate, res["golden_model_key"], res["hf_model_id"], "zhenwu_m890")
+        for corrupt in (
+            {"trace": "private-marker"},
+            {"serving": {"path": "private-marker"}},
+            {"serving": {**candidate["serving"], "preset": "gh" + "p_" + "x" * 20}},
+            {"serving": {**candidate["serving"], "preset": "gh" + "r_" + "x" * 20}},
+            {"score": 0.25, "score_num": 330},
+            {"chip": "810e"},
+        ):
+            with pytest.raises(ValueError):
+                validate(
+                    {**candidate, **corrupt},
+                    res["golden_model_key"],
+                    res["hf_model_id"],
+                    "zhenwu_m890",
+                )
+        validate(
+            {**candidate, "model": "sample-v2.1"},
+            "sample-v2.1",
+            res["hf_model_id"],
+            "zhenwu_m890",
+        )
+        return
     acc_ok = score == 0.9689
     assert res["status"] == ("pass" if acc_ok and not failed_phase else "fail")
     assert res["accuracy"]["score"] == score
@@ -1870,7 +1911,9 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
         for step in model_wf["jobs"]["sanity"]["steps"]
         if step.get("id") == "recipe"
     )
-    assert model_recipe["env"]["TIER"] == "model_sanity"
+    assert model_recipe["env"]["TIER"] == (
+        "${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}"
+    )
     assert model_recipe["env"]["PRESET"] == "${{ matrix.model.preset || '' }}"
     pr_wf = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "ppu-build-and-test.yaml").read_text()
@@ -1952,6 +1995,75 @@ def test_recipe_evalscope_install_preserves_runtime_numpy(
     if expected_install:
         expected_output.append("import evalscope")
     assert result.stdout.splitlines() == expected_output
+
+
+def test_recipe_proxy_preserved_for_pip_and_cleared_before_platform_check(
+    tmp_path: Path,
+) -> None:
+    script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text(encoding="utf-8")
+    verify_idx = script.index('ppu_image_stack.py" verify')
+    platform_idx = script.index("record_phase platform_check")
+    unset_marker = (
+        "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY"
+    )
+    unset_idx = script.index(unset_marker)
+    assert verify_idx < unset_idx < platform_idx
+    assert (
+        "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY" not in script[:verify_idx]
+    )
+
+    deps_script = CI_DIR / "ppu_ci_deps.sh"
+    log_file = tmp_path / "pip-calls.log"
+    python_bin = tmp_path / "python"
+    python_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "proxy = os.environ.get('https_proxy', '')\n"
+        f"with Path({str(log_file)!r}).open('a', encoding='utf-8') as f:\n"
+        "    f.write(f'{proxy}|{\" \".join(sys.argv[1:])}\\n')\n"
+        "if os.environ.get('FAIL_PROXIED') == '1' and proxy:\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    python_bin.chmod(0o755)
+
+    # First succeeds directly via proxy without retrying unproxied.
+    subprocess.run(
+        [
+            "bash",
+            "-euc",
+            f'source "{deps_script}" && ppu_ci_pip_install_online evalscope==1.14.1',
+        ],
+        env={
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "https_proxy": "http://proxy.invalid:8080",
+        },
+        check=True,
+    )
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        "http://proxy.invalid:8080|-m pip install evalscope==1.14.1"
+    ]
+
+    # When proxied pip fails, it retries once with proxy env vars unset.
+    log_file.unlink()
+    subprocess.run(
+        [
+            "bash",
+            "-euc",
+            f'source "{deps_script}" && ppu_ci_pip_install_online evalscope==1.14.1',
+        ],
+        env={
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "https_proxy": "http://proxy.invalid:8080",
+            "FAIL_PROXIED": "1",
+        },
+        check=True,
+    )
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        "http://proxy.invalid:8080|-m pip install evalscope==1.14.1",
+        "|-m pip install evalscope==1.14.1",
+    ]
 
 
 def test_prediction_only_file_cannot_supply_baseline(tmp_path: Path) -> None:
@@ -8750,7 +8862,64 @@ def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
     rendered = ppu_recipe.render_ci_matrix_markdown()
     assert "(PR core)" in rendered
     assert "(PR on-change)" in rendered
-    assert "PR default tiering in `fast_sanity`" in rendered
+    assert "**PR core** is the default `fast_sanity` selection" in rendered
+    assert "**PR on-change** (`pr_default: false`)" in rendered
     assert ppu_recipe.render_ci_matrix_markdown() == (
         ROOT / "tests" / "ppu" / "README.md"
     ).read_text(encoding="utf-8")
+
+
+def test_ci_coverage_summary_deduplicates_hard_gates() -> None:
+    catalog = {
+        ("a.yaml", "default", "zhenwu_m890", None): {
+            "fast_sanity",
+            "PR core",
+            "model_sanity",
+            "nightly_golden",
+        },
+        ("a.yaml", "default", "zhenwu_m890", "decode"): {"fast_sanity", "PR on-change"},
+        ("a.yaml", "default", "zhenwu_m890", "prefill"): {
+            "fast_sanity",
+            "PR on-change",
+            "model_sanity",
+            "nightly_golden",
+        },
+        ("b.yaml", "default", "zhenwu_m890", None): {"model_sanity"},
+        ("c.yaml", "default", "zhenwu_810e", None): set(),
+    }
+
+    assert ppu_recipe._render_ci_coverage_summary(catalog)[2:] == [
+        "| Zhenwu 810E | 1 | 0 | 0 | 0 | 0 (0.0%) | 1 |",
+        "| Zhenwu M890 | 4 | 1 | 2 | 2 | 2 (50.0%) | 0 |",
+        "| Total | 5 | 1 | 2 | 2 | 2 (40.0%) | 1 |",
+        "",
+        "For Zhenwu M890, **1 PR core + 2 Nightly with golden − 1 in both = 2 hard-gated** out of 4 (50.0%).",
+        "The 2 PR on-change combinations include **1 with a hard gate** (1 via Nightly) and **1 with conditional PR coverage only**.",
+    ]
+
+
+def test_model_sanity_coverage_requires_committed_accuracy_golden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e.models import _accuracy_gate as accuracy
+
+    monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
+    policy = {
+        "accuracy_gate": {"method": "golden_band"},
+        "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
+    }
+    resolved = {"golden_model_key": "sample", "hardware": "zhenwu_m890"}
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+    golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"
+    golden_dir.mkdir(parents=True)
+    (golden_dir / accuracy.pending_golden_filename("sample", "890p")).touch()
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+    (golden_dir / accuracy.golden_filename("sample", "890p")).touch()
+    assert ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(
+        policy, {**resolved, "hardware": "zhenwu_810e"}
+    )
+    policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
