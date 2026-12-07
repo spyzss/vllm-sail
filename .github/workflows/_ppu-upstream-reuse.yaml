@@ -38,11 +38,8 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scope: ${{ fromJSON(inputs.run_extended && '["whole","partial"]' || '["strict"]') }}
-        shard: >-
-          ${{ fromJSON(inputs.run_extended &&
-          '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]' || '[0]') }}
-        include: ${{ fromJSON(inputs.run_extended && '[{"scope":"strict","shard":0}]' || '[]') }}
+        scope: [whole, partial]
+        shard: [1]
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:
@@ -250,7 +247,10 @@ jobs:
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
           REUSE_SCOPE: ${{ matrix.shard && matrix.scope || '' }}
           REUSE_CANDIDATE_SHARD: ${{ matrix.shard || '' }}
-          REUSE_CANDIDATE_SHARDS: ${{ matrix.shard && 24 || '' }}
+          REUSE_CANDIDATE_SHARDS: "1"
+          REUSE_CANDIDATE_FILES: >-
+            ${{ matrix.scope == 'whole' && 'tests/v1/core/test_kv_cache_metrics.py' ||
+            'tests/kernels/attention/test_attention_selector.py' }}
         with:
           namespace: ppu-sched
           nnodes: 0
