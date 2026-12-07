@@ -1113,7 +1113,8 @@ def test_external_deepep_env_in_preset_overrides(tmp_path) -> None:
         (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text()
     )
     peers = "DEEPEP_NUM_MAX_ICN_PEERS"
-    doc["ppu"]["external_env"].append(peers)
+    if peers not in doc["ppu"]["external_env"]:
+        doc["ppu"]["external_env"].append(peers)
     preset = doc["presets"]["decode"]
     preset.setdefault("env", {})[peers] = "32"
     preset["variant_overrides"] = {"default": {"env": {peers: "16"}}}
