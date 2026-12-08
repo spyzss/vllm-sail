@@ -3897,9 +3897,6 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     )
     assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
     assert runtime["env"]["PPU_CI_REUSE_MODULE"] == "${{ matrix.module }}"
-    assert runtime["env"]["PPU_CI_REUSE_BATCH_MODULE"] == (
-        "${{ inputs.pr_mode || inputs.reuse_module == '' }}"
-    )
     assert not any("TOKEN" in key or "IMAGE" in key for key in runtime["env"])
     download = next(
         s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4"

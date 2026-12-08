@@ -97,9 +97,7 @@ def kill_test_process(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def run_files(
-    paths: list[str], temp: Path, reports: ElementTree.Element, isolate: bool
-) -> dict[str, dict]:
+def run_test_file(path: str, temp: Path, reports: ElementTree.Element) -> dict:
     junit = temp / "pytest.xml"
     passed_json = temp / "passed.json"
     junit.unlink(missing_ok=True)
@@ -110,7 +108,7 @@ def run_files(
         str(Path(__file__).resolve()),
         "_pytest",
         str(passed_json),
-        *paths,
+        path,
         "-q",
         "-ra",
         "--tb=short",
@@ -121,77 +119,63 @@ def run_files(
         "junit_family=xunit1",
         f"--junitxml={junit}",
     ]
-    print(f"Running whole upstream files: {', '.join(paths)}")
+    print(f"Running whole upstream file: {path}")
     started = time.monotonic()
     process = subprocess.Popen(args, start_new_session=True)
     try:
-        exit_code = process.wait(timeout=FILE_TIMEOUT if isolate else None)
+        exit_code = process.wait(timeout=FILE_TIMEOUT)
     except subprocess.TimeoutExpired:
         exit_code = None
-        print(f"Timed out after {FILE_TIMEOUT}s: {paths[0]}")
+        print(f"Timed out after {FILE_TIMEOUT}s: {path}")
     finally:
         if process.poll() is None:
             kill_test_process(process)
     elapsed = round(time.monotonic() - started, 1)
     passed = (
-        json.loads(passed_json.read_text(encoding="utf-8"))
+        json.loads(passed_json.read_text(encoding="utf-8")).get(path, 0)
         if passed_json.exists()
-        else {}
+        else 0
     )
-    cases = {path: Counter() for path in paths}
-    durations: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
     if junit.exists():
         for suite in ElementTree.parse(junit).getroot():
             reports.append(suite)
             for case in suite.iter("testcase"):
-                path = paths[0] if isolate else case.get("file", case.get("name"))
-                if path in cases:
-                    cases[path]["collected"] += 1
-                    durations[path] += float(case.get("time", "0"))
-                    for field in ("failure", "error", "skipped"):
-                        if case.find(field) is not None:
-                            cases[path][field] += 1
+                counts["collected"] += 1
+                for field in ("failure", "error", "skipped"):
+                    if case.find(field) is not None:
+                        counts[field] += 1
 
-    results = {}
-    for path, counts in cases.items():
-        if exit_code is None:
-            status = "timeout"
-        elif exit_code < 0:
-            status = "crash"
-        elif counts["error"]:
-            status = "error"
-        elif counts["failure"]:
-            status = "failed"
-        elif isolate and exit_code not in (0, 5):
-            status = "error"
-        elif passed.get(path, 0):
-            status = "passed"
-        elif counts["skipped"]:
-            status = "skipped"
-        elif not counts["collected"] and exit_code not in (0, 5):
-            status = "error"
-        else:
-            status = "empty"
-        results[path] = {
-            "status": status,
-            "exit_code": exit_code,
-            "seconds": elapsed if isolate else round(durations[path], 1),
-            "passed": passed.get(path, 0),
-            **counts,
-        }
-        print(f"{path}: {status} ({results[path]['passed']} passed)")
-    return results
+    if exit_code is None:
+        status = "timeout"
+    elif exit_code < 0:
+        status = "crash"
+    elif counts["error"]:
+        status = "error"
+    elif counts["failure"]:
+        status = "failed"
+    elif exit_code not in (0, 5):
+        status = "error"
+    elif passed:
+        status = "passed"
+    elif counts["skipped"]:
+        status = "skipped"
+    else:
+        status = "empty"
+    print(f"{path}: {status} ({passed} passed)")
+    return {
+        "status": status,
+        "exit_code": exit_code,
+        "seconds": elapsed,
+        "passed": passed,
+        **counts,
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modules-dir", type=Path, required=True)
     parser.add_argument("--module", default="")
-    parser.add_argument(
-        "--batch-module",
-        action="store_true",
-        help="Run a selected module in one pytest process",
-    )
     parser.add_argument("--results-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -217,20 +201,14 @@ def main() -> int:
 
     save_results()
     failed = False
-    isolate = bool(args.module) and not args.batch_module
     with tempfile.TemporaryDirectory(prefix="reuse-pytest-") as temp:
+        temp_dir = Path(temp)
         for module, paths in modules.items():
             print(f"=== Upstream reuse module {module} ({len(paths)} files) ===")
-            runnable = [path for path in paths if results[path]["status"] == "pending"]
-            batches = [[path] for path in runnable] if isolate else [runnable]
-            for batch in filter(None, batches):
-                batch_results = run_files(batch, Path(temp), reports, isolate=isolate)
-                failed |= any(
-                    result["exit_code"] not in (0, 5)
-                    for result in batch_results.values()
-                )
-                results.update(batch_results)
-                save_results()
+            for path in paths:
+                if results[path]["status"] == "pending":
+                    results[path] = run_test_file(path, temp_dir, reports)
+                    save_results()
             counts = Counter(results[path]["status"] for path in paths)
             summary = ", ".join(
                 f"{count} {status}" for status, count in sorted(counts.items())

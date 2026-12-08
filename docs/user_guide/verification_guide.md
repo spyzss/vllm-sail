@@ -168,14 +168,13 @@ pytest logs, JUnit XML and runtime identity.
 
 PR CI and connected **PPU debug** runs schedule one M890 single-card job per
 module. The jobs can run in parallel and use the same wheel artifact and
-read-only Hugging Face model and checkpoint caches. Each job reports its
-module's per-file results and counts. In **PPU debug**, select `upstream-reuse`
-and supply the wheel build run ID and SAIL SHA from the wheel manifest. Set
-`reuse_module` to a module name such as `kv_cache` to run that job in diagnostic
-mode with separate pytest processes per file. This keeps diagnostics available
-for the remaining files after a test crashes or times out. Enable
-`reuse_offline` to run in a Docker container with networking disabled and the
-pytest dependency staged before container startup.
+read-only Hugging Face model and checkpoint caches. The runner starts a fresh
+pytest process per file and continues with the remaining files after a
+failure, crash or timeout. In **PPU debug**, select `upstream-reuse` and supply
+the wheel build run ID and SAIL SHA from the wheel manifest. Set `reuse_module`
+to a module name such as `kv_cache` to run only that module. Enable
+`reuse_offline` to run the same runner in a Docker container with networking
+disabled and the pytest dependency staged before container startup.
 
 The authorized `/ci run` uses the default-branch workflow. Use `ci-preview`
 to validate workflow changes before merge. Release branches cut before the

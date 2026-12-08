@@ -302,7 +302,6 @@ jobs:
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
           PPU_CI_REUSE_MODULE: ${{ matrix.module }}
-          PPU_CI_REUSE_BATCH_MODULE: ${{ inputs.pr_mode || inputs.reuse_module == '' }}
         with:
           namespace: ppu-sched
           nnodes: 0

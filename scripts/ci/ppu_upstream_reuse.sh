@@ -132,12 +132,14 @@ PY
 # Keep upstream fixtures and configuration available without importing its source package.
 cp -a "${VLLM_SOURCE_ROOT}/tests" "${WORK_DIR}/tests"
 cp "${VLLM_SOURCE_ROOT}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
-module_args=(--module "${PPU_CI_REUSE_MODULE:-}")
-if [[ "${PPU_CI_REUSE_BATCH_MODULE:-false}" == "true" ]]; then
-    module_args+=(--batch-module)
+# Upstream Python tests also load the Rust frontend's wire-format fixtures.
+rust_fixtures="rust/src/engine-core-client/src/tests"
+if [[ -d "${VLLM_SOURCE_ROOT}/${rust_fixtures}" ]]; then
+    mkdir -p "${WORK_DIR}/${rust_fixtures%/*}"
+    cp -a "${VLLM_SOURCE_ROOT}/${rust_fixtures}" "${WORK_DIR}/${rust_fixtures}"
 fi
 python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py" \
     --modules-dir "${REUSE_MODULES_DIR:-${ROOT_DIR}/tests/upstream_reuse/modules}" \
-    "${module_args[@]}" \
+    --module "${PPU_CI_REUSE_MODULE:-}" \
     --results-dir "${REUSE_RESULTS_DIR}" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"
