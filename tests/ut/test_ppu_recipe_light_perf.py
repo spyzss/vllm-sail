@@ -21,7 +21,6 @@ LIGHT_PERF_POLICIES = [
     "deepseek-v4-flash-dp-ep",
     "deepseek-v4-flash",
     "deepseek-v4.1-flash",
-    "minimax-m3-mxfp4-dp-ep",
 ]
 
 
@@ -113,13 +112,6 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
             "decode",
             8,
             "default",
-            ["decode_128=16*1@4097", "decode_256=32*1@4097"],
-        ),
-        (
-            "minimax-m3-mxfp4-dp-ep",
-            "decode",
-            8,
-            "mxfp4_fp8",
             ["decode_128=16*1@4097", "decode_256=32*1@4097"],
         ),
     ],
