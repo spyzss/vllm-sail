@@ -358,10 +358,11 @@ def run(args):
         },
         "metrics": {},
     }
-    baseline_name = f"{args.policy.stem}-light-perf.json"
+    (group,) = groups
+    baseline_name = f"{args.policy.stem}-{group}.json"
     baseline = None
     if not args.capture_baseline:
-        path = ROOT / "tests/e2e/perf/baselines/890p" / baseline_name
+        path = ROOT / "tests/e2e/light_perf/baselines/890p" / baseline_name
         baseline = json.loads(path.read_text())
 
     write_json(output / "commands.json", {"argv": cmd, "env": resolved["server_env"]})

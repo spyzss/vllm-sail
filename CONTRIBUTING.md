@@ -246,6 +246,8 @@ filename without `.yaml`, such as `light_perf:deepseek-v4-flash-dp-ep`.
 TP policies measure prefill. DP+EP policies with the `deepep_low_latency`
 backend measure one decode step with a 4096-token prefix per request. The
 runner divides the global decode concurrency across DP ranks.
+Each run builds its `vllm bench forward` command from the selected revision's
+recipe and `light_perf` policy.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
@@ -256,7 +258,10 @@ The recipe container entrypoint can capture a replacement baseline on an
 M890 runtime. Set `TIER=light_perf` and
 `PPU_LIGHT_PERF_CAPTURE_BASELINE=true` with the verified wheels, model cache and
 recipe paths. Keep the raw results under the run directory and commit the
-generated baseline JSON under `tests/e2e/perf/baselines/890p/`.
+generated `<policy>-prefill.json` or `<policy>-decode.json` under
+`tests/e2e/light_perf/baselines/890p/`. The baseline's `config.benchmark_args`
+records the normalized command arguments used during capture for comparison
+with the current run's configuration.
 `PPU_LIGHT_PERF_LOCAL_CHECKPOINT` can point to the mounted checkpoint export for
 this capture. Nightly uses the recorded content hashes to report any
 differences in model or tokenizer files alongside the latency results.

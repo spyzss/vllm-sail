@@ -15,7 +15,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts/ci"
 POLICY = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-BASELINE = ROOT / "tests/e2e/perf/baselines/890p/deepseek-v4.1-flash-light-perf.json"
+BASELINE_DIR = ROOT / "tests/e2e/light_perf/baselines/890p"
+BASELINE = BASELINE_DIR / "deepseek-v4.1-flash-prefill.json"
 LIGHT_PERF_POLICIES = [
     "deepseek-v4-flash-dp-ep",
     "deepseek-v4-flash",
@@ -145,7 +146,7 @@ def test_new_policy_runs_the_shapes_with_a_baseline(
     assert [
         command[i + 1] for i, flag in enumerate(command) if flag == "--case"
     ] == shapes
-    baseline = json.loads(BASELINE.with_name(f"{slug}-light-perf.json").read_text())
+    baseline = json.loads((BASELINE_DIR / f"{slug}-{group}.json").read_text())
     assert baseline["provenance"]["policy"] == slug
     assert baseline["provenance"]["variant"] == variant
     assert baseline["provenance"]["preset"] == resolved["preset"]
@@ -228,11 +229,16 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
 
 
 @pytest.mark.parametrize("routing", ["zipf", "balanced"])
-def test_run_measures_when_torch_fingerprint_differs(
+def test_run_uses_current_recipe_for_comparison_and_capture(
     tmp_path, monkeypatch, modules, routing
 ):
     recipe, runner = modules
     policy = recipe._load_yaml(POLICY)
+    serving = recipe._load_yaml(ROOT / policy["recipe"])
+    flags = serving["model"]["base_args"]
+    flags[flags.index("--gpu-memory-utilization") + 1] = "0.85"
+    recipe_path = tmp_path / "serving.yaml"
+    recipe_path.write_text(yaml.safe_dump(serving))
     baseline = json.loads(BASELINE.read_text())
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
@@ -286,7 +292,7 @@ def test_run_measures_when_torch_fingerprint_differs(
         runner, "read_measurements", lambda *_, **__: baseline["metrics"]
     )
     args = SimpleNamespace(
-        recipe=ROOT / policy["recipe"],
+        recipe=recipe_path,
         policy=POLICY,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
@@ -296,16 +302,26 @@ def test_run_measures_when_torch_fingerprint_differs(
     assert runner.run(args) == 0
     launch.assert_called_once()
     command = launch.call_args.args[0]
+    assert command[command.index("--gpu-memory-utilization") + 1] == "0.85"
     assert command[command.index("--routing") + 1] == routing
     assert ("--exclude-sampler" in command) == (routing == "zipf")
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
-    assert {"checkpoint_files_sha256", "torch_sha256"} <= set(
-        summary["config_mismatch"]
-    )
+    assert {
+        "benchmark_args",
+        "checkpoint_files_sha256",
+        "recipe_config_digest",
+        "torch_sha256",
+    } <= set(summary["config_mismatch"])
     assert {case["case"]: case["status"] for case in summary["cases"]} == dict.fromkeys(
         baseline["metrics"], "PASS"
     )
+    args.capture_baseline = True
+    args.results_dir = tmp_path / "capture"
+    assert runner.run(args) == 0
+    assert (args.results_dir / BASELINE.name).read_bytes() == (
+        args.results_dir / "measurement.json"
+    ).read_bytes()
 
 
 @pytest.mark.parametrize("torch_differs", [False, True])
@@ -409,7 +425,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     decode = tmp_path / "ppu-recipe-light_perf-deepseek-v4-flash-dp-ep-123-1"
     decode.mkdir()
     decode_baseline = json.loads(
-        BASELINE.with_name("deepseek-v4-flash-dp-ep-light-perf.json").read_text()
+        (BASELINE_DIR / "deepseek-v4-flash-dp-ep-decode.json").read_text()
     )
     runner.write_json(
         decode / "summary.json", runner.assess(decode_baseline, decode_baseline)
