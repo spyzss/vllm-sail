@@ -16,7 +16,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts/ci"
 POLICY = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-INT8_POLICY = POLICY.with_stem("deepseek-v4.1-flash-810e")
 BASELINE = ROOT / "tests/e2e/perf/baselines/890p/deepseek-v4.1-flash-light-perf.json"
 
 
@@ -91,30 +90,30 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
         )
 
 
-def test_810e_policy_resolves_int8_cases_within_its_own_limits(modules):
+def test_variant_command_overrides_preset_command(tmp_path, modules):
     recipe, _ = modules
-    model = ROOT / recipe._load_yaml(INT8_POLICY)["recipe"]
-    resolved = recipe.resolve_recipe(model, policy_path=INT8_POLICY, tier="light_perf")
-    other = recipe.resolve_recipe(model, policy_path=POLICY, tier="light_perf")
-    assert resolved["preset"] == other["preset"] == "prefill_light_perf"
-    assert resolved["ppu_count"] == 8
-    assert (resolved["hardware"], resolved["variant"], resolved["precision"]) == (
-        "zhenwu_810e",
-        "w8a8_int8",
-        "w8a8_int8",
-    )
-    assert resolved["resolved_model"].endswith("-W8A8-INT8")
-    assert other["resolved_model"].endswith("-MXFP4-FP8-Engram-MXFP8")
-    assert resolved["config_digest"] != other["config_digest"]
-    argv = resolved["argv"]
-    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--case"] == [
-        "prefill_4k=4096",
-        "prefill_16k=16384",
+    model = ROOT / recipe._load_yaml(POLICY)["recipe"]
+    doc = recipe._load_yaml(model)
+    preset = doc["presets"]["prefill_light_perf"]
+    command = [
+        "vllm",
+        "bench",
+        "forward",
+        "--case",
+        "probe=1",
+        "--output-json",
+        "prefill.json",
     ]
-    assert "--max-model-len=16384" in argv
-    assert "--max-num-batched-tokens=16384" in argv
-    assert "--max-num-seqs=1" in argv
-    assert argv[argv.index("--kv-cache-dtype") + 1] == "auto"
+    preset["variant_overrides"] = {"default": {"command": command}}
+    fixture = tmp_path / "recipe.yaml"
+    fixture.write_text(yaml.safe_dump(doc))
+    resolved = recipe.resolve_recipe(fixture, preset="prefill_light_perf")
+    argv = resolved["argv"]
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--case"] == ["probe=1"]
+    assert (
+        resolved["config_digest"]
+        != recipe.resolve_recipe(model, preset="prefill_light_perf")["config_digest"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -152,8 +151,10 @@ def test_prefill_preset_rejects_invalid_command(
     recipe, _ = modules
     doc = recipe._load_yaml(ROOT / recipe._load_yaml(POLICY)["recipe"])
     preset = doc["presets"]["prefill_light_perf"]
-    settings = preset["variant_overrides"]["w8a8_int8"] if variant_override else preset
-    settings["command"] = command
+    if variant_override:
+        preset["variant_overrides"] = {"default": {"command": command}}
+    else:
+        preset["command"] = command
     with pytest.raises(recipe.ValidationError, match=error):
         recipe.validate_serving_recipe_structure(doc, context="test recipe")
 
@@ -239,28 +240,15 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
     }
 
 
-@pytest.mark.parametrize("capture", [True, False])
 @pytest.mark.parametrize(
-    "policy_path,chip,device_name",
-    [
-        (POLICY, "890p", "ZW-M890P"),
-        (INT8_POLICY, "810e", "PPU-ZW810E"),
-    ],
+    "capture, mounted", [(True, False), (True, True), (False, False)]
 )
 def test_run_launches_resolved_preset_and_round_trips_baseline(
-    tmp_path, monkeypatch, modules, capture, policy_path, chip, device_name
+    tmp_path, monkeypatch, modules, capture, mounted
 ):
     recipe, runner = modules
-    policy = recipe._load_yaml(policy_path)
+    policy = recipe._load_yaml(POLICY)
     baseline = json.loads(BASELINE.read_text())
-    if chip == "810e":
-        baseline = {
-            "schema_version": 1,
-            "metrics": {
-                "prefill_4k": {"median_us": 100},
-                "prefill_16k": {"median_us": 400},
-            },
-        }
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     for name in (
@@ -270,35 +258,15 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         "model.safetensors.index.json",
     ):
         (checkpoint / name).write_bytes(b"{}\n")
-    weight = {"type": "int", "num_bits": 8, "symmetric": True}
-    quant = (
-        {"quant_method": "mxfp4"}
-        if chip == "890p"
-        else {
-            "quant_method": "compressed-tensors",
-            "format": "int-quantized",
-            "expert_dtype": "int8",
-            "config_groups": {
-                "w8a8": {
-                    "targets": ["Linear"],
-                    "weights": {**weight, "strategy": "channel", "dynamic": False},
-                    "input_activations": {
-                        **weight,
-                        "strategy": "token",
-                        "dynamic": True,
-                    },
-                }
-            },
-        }
-    )
+    quant = {"quant_method": "mxfp4"}
     config = {"model_type": "deepseek_v41"}
     if capture:
         config["text_config"] = {"quantization_config": quant}
     else:
         config["quantization_config"] = quant
     runner.write_json(checkpoint / "config.json", config)
-    baseline_name = f"{policy_path.stem}-light-perf.json"
-    baseline_path = tmp_path / "tests/e2e/perf/baselines" / chip / baseline_name
+    baseline_name = BASELINE.name
+    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
     baseline_path.parent.mkdir(parents=True)
     if not capture:
         runner.write_json(baseline_path, baseline)
@@ -311,7 +279,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
 
     resolved = recipe.resolve_recipe(
         ROOT / policy["recipe"],
-        policy_path=policy_path,
+        policy_path=POLICY,
         tier="light_perf",
         model_dir=checkpoint,
     )
@@ -335,7 +303,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     imports = {
         "torch": SimpleNamespace(
             cuda=SimpleNamespace(
-                device_count=lambda: 8, get_device_name=lambda _: device_name
+                device_count=lambda: 8, get_device_name=lambda _: "ZW-M890P"
             )
         ),
         "huggingface_hub": SimpleNamespace(
@@ -368,22 +336,21 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     monkeypatch.setattr(runner, "read_measurements", measurements)
     args = SimpleNamespace(
         recipe=ROOT / policy["recipe"],
-        policy=policy_path,
+        policy=POLICY,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
         capture_baseline=capture,
-        local_checkpoint=checkpoint if capture and chip == "890p" else None,
+        local_checkpoint=checkpoint if capture and not mounted else None,
         assets_map=None,
     )
-    if chip == "810e":
+    if mounted:
         args.assets_map = tmp_path / "assets.json"
         runner.write_json(
-            args.assets_map, {"deepseek-v4.1-flash-w8a8-int8": str(checkpoint)}
+            args.assets_map, {"deepseek-v4.1-flash-mxfp4": str(checkpoint)}
         )
         imports["huggingface_hub"].snapshot_download = Mock(side_effect=AssertionError)
     if not capture:
-        other_chip = "810e" if chip == "890p" else "890p"
-        misplaced = baseline_path.parents[1] / other_chip / baseline_name
+        misplaced = baseline_path.parents[1] / "810e" / baseline_name
         misplaced.parent.mkdir()
         baseline_path.rename(misplaced)
         with pytest.raises(FileNotFoundError) as missing:
@@ -418,7 +385,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     assert measurement["config"]["hardware"] == resolved["hardware"]
     assert measurement["config"]["precision"] == resolved["precision"]
     assert measurement["config"]["variant"] == resolved["variant"]
-    if chip == "810e":
+    if mounted:
         assert measurement["provenance"]["checkpoint_source"] == "mounted_checkpoint"
     assert "config_mismatch" not in summary
     if capture:
@@ -437,9 +404,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         checkpoint / "config.json",
         {
             "model_type": "deepseek_v41",
-            "quantization_config": {
-                "quant_method": "mxfp4" if chip == "810e" else "compressed-tensors"
-            },
+            "quantization_config": {"quant_method": "compressed-tensors"},
         },
     )
     launch.reset_mock()
@@ -463,6 +428,16 @@ def test_light_perf_rejects_wrong_board_or_count(modules, devices):
     _, runner = modules
     with pytest.raises(ValueError, match="requires 8 PPU-ZW810E"):
         runner.baseline_chip({"hardware": "zhenwu_810e", "ppu_count": 8}, devices)
+
+
+def test_light_perf_selects_baseline_chip_for_matching_devices(modules):
+    _, runner = modules
+    assert (
+        runner.baseline_chip(
+            {"hardware": "zhenwu_810e", "ppu_count": 2}, ["PPU-ZW810E"] * 2
+        )
+        == "810e"
+    )
 
 
 @pytest.mark.parametrize("torch_differs", [False, True])

@@ -2,7 +2,6 @@ schema_version: ppu-test-policy/v1
 model_id: deepseek-ai/DeepSeek-V4.1-Flash
 recipe: tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml
 hardware: zhenwu_m890
-variant: default
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02

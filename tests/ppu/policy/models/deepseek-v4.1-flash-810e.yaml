@@ -9,8 +9,6 @@ accuracy_gate:
   golden_source: framework_repo
   save_per_question: true
 tiers:
-  light_perf:
-    preset: prefill_light_perf
   fast_sanity:
     preset: decode_nographs
     dummy_weights: true
