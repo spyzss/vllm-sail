@@ -194,7 +194,11 @@ def verify_checkpoint_precision(resolved, checkpoint):
     from vllm_sail.models.deepseek_v41.config import is_w8a8_int8_export
 
     config = json.loads((checkpoint / "config.json").read_text())
-    quant = config.get("quantization_config") or {}
+    # DeepseekV41Config flattens text_config before applying top-level fields.
+    text_config = config.get("text_config") or {}
+    quant = (
+        config.get("quantization_config", text_config.get("quantization_config")) or {}
+    )
     method = quant.get("quant_method")
     precision = resolved["precision"]
     matches = (precision == "mxfp4" and method == "mxfp4") or (

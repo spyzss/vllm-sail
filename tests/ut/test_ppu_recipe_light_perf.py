@@ -291,10 +291,12 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
             },
         }
     )
-    runner.write_json(
-        checkpoint / "config.json",
-        {"model_type": "deepseek_v41", "quantization_config": quant},
-    )
+    config = {"model_type": "deepseek_v41"}
+    if capture:
+        config["text_config"] = {"quantization_config": quant}
+    else:
+        config["quantization_config"] = quant
+    runner.write_json(checkpoint / "config.json", config)
     baseline_name = f"{policy_path.stem}-light-perf.json"
     baseline_path = tmp_path / "tests/e2e/perf/baselines" / chip / baseline_name
     baseline_path.parent.mkdir(parents=True)
