@@ -349,6 +349,7 @@
   "vllm.models.kimi_k3.nvidia.low_latency_gemm.low_latency_linear": "7f2b543ee6b42c4ab39aba179ca859a524f79d19e395ce37fb6827d1c88c651a",
   "vllm.models.kimi_k3.nvidia.mla.low_latency_linear": "7f2b543ee6b42c4ab39aba179ca859a524f79d19e395ce37fb6827d1c88c651a",
   "vllm.models.kimi_k3.nvidia.model.DeepGemmMegaMoEExperts": "adb4e28b8b0325cfda12d8139c08149abbfd17c1e0f01df5c81989716e141abb",
+  "vllm.models.kimi_k3.nvidia.model.KimiMoE.forward": "4e6940ec55ef2465fb4b628197da36d7781ec6a34a4595afde9fecc65001c047",
   "vllm.models.kimi_k3.nvidia.model.KimiRoutedOutputTransform.forward": "c1d277f467086512ce836fc2f2b4a6cec9967c61921e2e5fb5b37c4e5099175c",
   "vllm.models.kimi_k3.nvidia.model.attn_res": "b6745e3c4992ccf480a058f6aa570d53848550e440a0ed06ea6c54dc91dac8c0",
   "vllm.models.kimi_k3.nvidia.ops.attn_res._attn_res_kernel": "additive",

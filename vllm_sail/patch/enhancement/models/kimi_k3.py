@@ -11,6 +11,10 @@ These patches record whether the projection is quantized, force every batch
 onto tier 1 when it is, and route both the tier-1 GEMM and
 ``KimiRoutedOutputTransform``'s residual epilogue through the layer. An
 unquantized up-projection keeps delegating to upstream unchanged.
+
+A second, opt-in patch (``VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP``) runs the
+MegaMoE layer's shared expert on the aux stream beside the MegaMoE launch
+instead of serially after it. Delegates to upstream everywhere else.
 """
 
 from __future__ import annotations
@@ -25,14 +29,16 @@ from vllm.models.kimi_k3.nvidia.latent_moe_runner import (
     LatentMoERunner,
     LatentTailTier,
 )
-from vllm.models.kimi_k3.nvidia.model import KimiRoutedOutputTransform
+from vllm.models.kimi_k3.nvidia.model import KimiMoE, KimiRoutedOutputTransform
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
+from vllm_sail import envs as sail_envs
 from vllm_sail.patch.utils import patch
 
 # Captured before patching so every replacement can fall back to upstream.
+_upstream_moe_forward = KimiMoE.forward
 _upstream_runner_init = LatentMoERunner.__init__
 _upstream_select_tail_tier = LatentMoERunner._select_tail_tier
 _upstream_overlap_allreduce_tail = LatentMoERunner._overlap_allreduce_tail
@@ -161,6 +167,69 @@ def transform_forward(self, hidden_states, residual=None):
     if self.norm is not None:
         hidden_states = self.norm(hidden_states)
     return residual.add_(self.up_proj(hidden_states)[0])
+    # PPU MODIFICATION: end
+
+
+@patch(
+    "vllm.models.kimi_k3.nvidia.model",
+    "KimiMoE.forward",
+    reason=(
+        "Upstream runs the MegaMoE layer's shared expert on the main stream "
+        "after the MegaMoE launch, so its GEMMs and TP collectives are pure "
+        "serial latency although they only read the MoE input. On PPU, with "
+        "VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP=1, run it on the aux stream "
+        "beside MegaMoE; delegates to upstream elsewhere."
+    ),
+    remove_when=(
+        "upstream runs the Kimi K3 MegaMoE shared expert concurrently with "
+        "the MegaMoE launch."
+    ),
+)
+def moe_forward(self, hidden_states):
+    if not (
+        current_platform.is_ppu()
+        and sail_envs.VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP
+        and self.use_mega_moe
+        and self.shared_experts is not None
+        and self._down_proj_stream is not None
+    ):
+        return _upstream_moe_forward(self, hidden_states)
+    # PPU MODIFICATION: begin — verbatim upstream body for the MegaMoE branch,
+    # with the shared expert moved onto the aux stream beside the MegaMoE
+    # launch. Re-diff against upstream whenever its hybrid-EP entry or the
+    # MegaMoE branch changes.
+    num_tokens, hidden_size = hidden_states.shape
+    hidden_states = hidden_states.view(-1, hidden_size)
+    ep = self._hybrid_ep_layer() if self.use_mega_moe else None
+    if ep is not None and ep.serves(num_tokens):
+        return ep.run(hidden_states)
+    # Overlap the gate with the routed down projection; the returned hidden
+    # states are already down-projected. Keep the original ``hidden_states``
+    # for the shared experts.
+    routed_hidden_states, router_output, topk_ids = (
+        self._maybe_overlap_router_and_down_proj(hidden_states)
+    )
+    assert self.routed_output_transform is not None
+    assert topk_ids is not None
+    # MegaMoE reads only the down-projected latent; the shared expert reads
+    # only the un-projected input, so neither depends on the other. The aux
+    # stream waits on the join of the router/down-projection pair above, and
+    # the main stream joins the shared expert before the up-projection GEMM
+    # folds it in as the residual. Under a breakable CUDA graph capture,
+    # maybe_execute_in_parallel falls back to upstream's sequential order.
+    final_hidden_states, shared_output = maybe_execute_in_parallel(
+        lambda: self.experts(routed_hidden_states, router_output, topk_ids),
+        lambda: self.shared_experts(hidden_states),
+        self._down_proj_events[0],
+        self._down_proj_events[1],
+        self._down_proj_stream,
+    )
+    # The shared output is folded into the up-projection GEMM's beta-add
+    # epilogue, so combining the two branches costs no extra kernel.
+    final_hidden_states = self.routed_output_transform(
+        final_hidden_states, residual=shared_output
+    )
+    return final_hidden_states.view(num_tokens, hidden_size)
     # PPU MODIFICATION: end
 
 

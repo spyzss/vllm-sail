@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
+    VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
@@ -635,6 +636,20 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "Use exact per-token FP32 output scales per WV group instead of "
             "packed per-32 UE8M0 scales in fused V4.1 attention; requires "
             "Zhenwu M890 (capability 8.9) and a compatible `flash_mla` wheel."
+        ),
+    ),
+    # Kimi K3 MegaMoE: upstream runs the shared expert on the main stream after
+    # the MegaMoE launch. True -> run it on the aux stream beside MegaMoE (the
+    # longest op in the layer) so its GEMMs and TP collectives are hidden.
+    # Default OFF (opt-in) until the PPU profile confirms MegaMoE leaves idle
+    # SMs for the concurrent shared-expert GEMMs.
+    _bool_spec(
+        "VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP",
+        section="Kimi K3",
+        default=False,
+        description=(
+            "Run the Kimi K3 shared expert on the aux stream beside the MegaMoE "
+            "launch instead of serially after it."
         ),
     ),
     # -- GLM-5-Next kpool --------------------------------------------------

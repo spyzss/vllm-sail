@@ -60,6 +60,12 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_PPU_KV_NVFP4` | `0` | `0`, `1` | `VLLM_PPU_PPU_KV_NVFP4` | Opt into a 288-byte NVFP4 record for the compressed KV cache while keeping 528-byte MXFP8 for the sliding-window cache; requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, `VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu M890 (capability 8.9), and `sliding_window % 8 == 0` (lossy). |
 | `VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE` | `0` | `0`, `1` | `VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE` | Use exact per-token FP32 output scales per WV group instead of packed per-32 UE8M0 scales in fused V4.1 attention; requires Zhenwu M890 (capability 8.9) and a compatible `flash_mla` wheel. |
 
+## Kimi K3
+
+| Variable | Default | Values | Aliases | Description |
+| --- | --- | --- | --- | --- |
+| `VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP` | `0` | `0`, `1` | `VLLM_PPU_KIMI_K3_SHARED_EXPERT_OVERLAP` | Run the Kimi K3 shared expert on the aux stream beside the MegaMoE launch instead of serially after it. |
+
 ## GLM-5-Next kpool
 
 | Variable | Default | Values | Aliases | Description |

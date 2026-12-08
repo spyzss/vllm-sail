@@ -28,7 +28,9 @@ Modules, and why each is import-on-install like the rest of the framework:
   draft's layer naming. The pinned upstream passes the quantization config
   directly to the MLA projections.
 * ``kimi_k3`` — quantized routed up-projection support for the latent-MoE
-  tail's fused tiers.
+  tail's fused tiers, plus the opt-in
+  ``VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP`` schedule that runs the MegaMoE
+  shared expert beside the MegaMoE launch.
 * ``llama4`` — torch.compile on the custom router (+1).
 * ``minimax_m3`` — retain ordinary MoE finalize on PPU before NVIDIA imports.
 * ``minimax_m3_msa`` — route MiniMax M3 indexer + sparse attend to the SAIL

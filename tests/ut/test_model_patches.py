@@ -402,6 +402,7 @@ _EXPECTED_TARGETS = {
     ("vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner._select_tail_tier"),
     "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner.__init__",
     "vllm.models.kimi_k3.nvidia.model.KimiRoutedOutputTransform.forward",
+    "vllm.models.kimi_k3.nvidia.model.KimiMoE.forward",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_k_norm_quant_insert",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_q_quant_fold_weights",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.dsa_fused_prologue",
@@ -559,6 +560,154 @@ def test_kimi_k3_megamoe_uses_already_reduced_shared_residual() -> None:
     transform = NS(norm=None, up_proj=UpProj(), _mega_shared_partial=True)
     assert transform_forward(transform, "routed", residual) is residual
     assert added == ["routed"]
+
+
+class _HiddenStates:
+    """Tensor stand-in: the MegaMoE branch only reads ``shape`` and ``view``."""
+
+    def __init__(self, num_tokens: int, hidden_size: int) -> None:
+        self.shape = (num_tokens, hidden_size)
+        self.hidden_size = hidden_size
+
+    def view(self, *shape):
+        assert shape == (-1, self.hidden_size)
+        return self
+
+
+def _kimi_moe_layer(
+    *, use_mega_moe=True, shared_experts=True, down_proj_stream=True, ep=None
+):
+    """A ``KimiMoE`` stand-in that records every branch call in order."""
+    calls = []
+
+    def record(name):
+        def call(*args):
+            calls.append((name, *args))
+            return f"{name}-out"
+
+        return call
+
+    def transform(final_hidden_states, residual=None):
+        calls.append(("transform", final_hidden_states, residual))
+        return NS(
+            view=lambda num_tokens, hidden_size: ("view", num_tokens, hidden_size)
+        )
+
+    layer = NS(
+        use_mega_moe=use_mega_moe,
+        shared_experts=record("shared") if shared_experts else None,
+        _down_proj_stream=object() if down_proj_stream else None,
+        _down_proj_events=(object(), object()),
+        routed_output_transform=transform,
+        _hybrid_ep_layer=lambda: ep,
+        _maybe_overlap_router_and_down_proj=lambda hidden: (
+            calls.append(("router", hidden)) or ("latent", "weights", "ids")
+        ),
+    )
+    layer.experts = record("routed")
+    return layer, calls
+
+
+def _moe_forward(*, is_ppu: bool, overlap: bool):
+    """Extract ``moe_forward`` with upstream's forward and the stream helper stubbed.
+
+    The extracted body sees only the injected names, so the gate and the
+    stream helper are driven entirely by the stubs.
+    """
+    upstream_calls = []
+    parallel_calls = []
+
+    def maybe_execute_in_parallel(fn0, fn1, event0, event1, aux_stream):
+        parallel_calls.append((event0, event1, aux_stream))
+        # Run the aux-stream branch first: the MegaMoE branch must not depend on
+        # the shared expert's output until the transform folds it in.
+        result1 = fn1()
+        return fn0(), result1
+
+    moe_forward = function(
+        "vllm_sail/patch/enhancement/models/kimi_k3.py",
+        "moe_forward",
+        {
+            "current_platform": NS(is_ppu=lambda: is_ppu),
+            "sail_envs": NS(VLLM_SAIL_KIMI_K3_SHARED_EXPERT_OVERLAP=overlap),
+            "_upstream_moe_forward": (
+                lambda self, hidden_states: upstream_calls.append(hidden_states)
+                or "upstream"
+            ),
+            "maybe_execute_in_parallel": maybe_execute_in_parallel,
+        },
+    )
+    return moe_forward, upstream_calls, parallel_calls
+
+
+def test_kimi_k3_shared_expert_overlap_runs_beside_megamoe() -> None:
+    """With the switch on, MegaMoE and the shared expert share one parallel pair.
+
+    The pair reuses the router/down-projection stream and events, the shared
+    expert reads the un-projected input, and its output reaches the routed
+    output transform as the residual exactly as in the serial upstream body.
+    """
+    moe_forward, upstream_calls, parallel_calls = _moe_forward(
+        is_ppu=True, overlap=True
+    )
+    layer, layer_calls = _kimi_moe_layer()
+    hidden = _HiddenStates(3, 4)
+
+    assert moe_forward(layer, hidden) == ("view", 3, 4)
+    assert upstream_calls == []
+    assert parallel_calls == [
+        (
+            layer._down_proj_events[0],
+            layer._down_proj_events[1],
+            layer._down_proj_stream,
+        )
+    ]
+    assert layer_calls == [
+        ("router", hidden),
+        ("shared", hidden),
+        ("routed", "latent", "weights", "ids"),
+        ("transform", "routed-out", "shared-out"),
+    ]
+
+
+def test_kimi_k3_shared_expert_overlap_keeps_hybrid_ep_entry() -> None:
+    """A served hybrid-EP batch never reaches the MegaMoE branch."""
+    moe_forward, upstream_calls, parallel_calls = _moe_forward(
+        is_ppu=True, overlap=True
+    )
+    ep = NS(serves=lambda num_tokens: num_tokens <= 4, run=lambda hidden: "ep-out")
+    layer, layer_calls = _kimi_moe_layer(ep=ep)
+
+    assert moe_forward(layer, _HiddenStates(3, 4)) == "ep-out"
+    assert upstream_calls == []
+    assert parallel_calls == []
+    assert layer_calls == []
+
+
+@pytest.mark.parametrize(
+    ("is_ppu", "overlap", "layer_kwargs"),
+    [
+        pytest.param(False, True, {}, id="non-ppu"),
+        pytest.param(True, False, {}, id="switch-off"),
+        pytest.param(True, True, {"use_mega_moe": False}, id="non-mega-moe"),
+        pytest.param(True, True, {"shared_experts": False}, id="no-shared-expert"),
+        pytest.param(True, True, {"down_proj_stream": False}, id="no-aux-stream"),
+    ],
+)
+def test_kimi_k3_shared_expert_overlap_delegates_to_upstream(
+    is_ppu: bool, overlap: bool, layer_kwargs: dict
+) -> None:
+    """Every gate miss keeps upstream's forward as the only code path."""
+    moe_forward, upstream_calls, parallel_calls = _moe_forward(
+        is_ppu=is_ppu, overlap=overlap
+    )
+    layer, layer_calls = _kimi_moe_layer(**layer_kwargs)
+    hidden = _HiddenStates(3, 4)
+
+    assert moe_forward(layer, hidden) == "upstream"
+    assert upstream_calls == [hidden]
+    assert parallel_calls == []
+    assert layer_calls == []
 
 
 _LOW_LATENCY_TARGET = "vllm.models.kimi_k3.nvidia.low_latency_gemm.low_latency_linear"
