@@ -74,6 +74,7 @@ POLICY_TIERS = frozenset(
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -449,7 +450,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
@@ -4998,7 +4999,6 @@ def validate_policy_structure(
             "measurement",
             "accuracy_gate",
             "eval_defaults",
-            "replaces_legacy_cases",
             "stages",
             "tiers",
         },
@@ -5073,21 +5073,6 @@ def validate_policy_structure(
             allowed=POLICY_TIERS,
             context=f"{context}.tiers",
         )
-    if "replaces_legacy_cases" in policy:
-        cases = policy["replaces_legacy_cases"]
-        if (
-            not isinstance(cases, list)
-            or not cases
-            or any(not isinstance(case, str) or not case.strip() for case in cases)
-            or len(set(cases)) != len(cases)
-        ):
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases must be a nonempty list of unique case IDs"
-            )
-        if "model_sanity" not in tiers:
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases requires tiers.model_sanity"
-            )
     if tiers:
         if "light_perf" in tiers:
             light_perf_context = f"{context}.tiers.light_perf"
@@ -5834,20 +5819,6 @@ def _format_model_sanity_stages(policy_doc: dict[str, Any]) -> str:
     return ", ".join(items) if items else _md_code("none")
 
 
-def _legacy_serve_flags(server_cmd: list[str]) -> list[str]:
-    if not server_cmd:
-        return []
-    first_flag = next(
-        (idx for idx, tok in enumerate(server_cmd) if str(tok).startswith("--")),
-        len(server_cmd),
-    )
-    entries = _parse_flag_entries([str(tok) for tok in server_cmd[first_flag:]])
-    filtered = _remove_flag_entries(
-        entries, ["--served-model-name", "--host", "--port"]
-    )
-    return _render_entries(filtered)
-
-
 def _render_md_table(headers: list[str], rows: list[list[str]]) -> list[str]:
     lines = [
         "| " + " | ".join(_md_cell(h) for h in headers) + " |",
@@ -5888,6 +5859,94 @@ def _format_catalog_gate_tiers(tiers: Sequence[str]) -> str:
     return ", ".join(_md_code(t) for t in ordered)
 
 
+def model_sanity_has_accuracy_golden(
+    policy: Mapping[str, Any], resolved: Mapping[str, Any]
+) -> bool:
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    if (policy.get("accuracy_gate") or {}).get("method") != "golden_band" or not any(
+        stage["kind"] == "evalscope" for stage in stages
+    ):
+        return False
+
+    repo_root = str(REPO_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
+    return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
+
+
+def _render_ci_coverage_summary(
+    catalog_gates: Mapping[tuple[str, str, str, str | None], set[str]],
+) -> list[str]:
+    hardware_names = {"zhenwu_810e": "Zhenwu 810E", "zhenwu_m890": "Zhenwu M890"}
+    by_hardware: dict[str, list[set[str]]] = {}
+    for (_, _, hardware, _), gates in catalog_gates.items():
+        by_hardware.setdefault(hardware, []).append(gates)
+
+    rows: list[list[str]] = []
+    example: list[str] = []
+    hard_gate_lanes = {"PR core", "nightly_golden"}
+    for hardware, combinations in [
+        *sorted(by_hardware.items()),
+        ("Total", list(catalog_gates.values())),
+    ]:
+        pr_core = sum("PR core" in gates for gates in combinations)
+        pr_on_change = sum("PR on-change" in gates for gates in combinations)
+        nightly_golden = sum("nightly_golden" in gates for gates in combinations)
+        hard_gated = sum(bool(gates & hard_gate_lanes) for gates in combinations)
+        total = len(combinations)
+        hard_gate_rate = hard_gated / total if total else 0.0
+        rows.append(
+            [
+                hardware_names.get(hardware, hardware),
+                str(total),
+                str(pr_core),
+                str(pr_on_change),
+                str(nightly_golden),
+                f"{hard_gated} ({hard_gate_rate:.1%})",
+                str(sum(not gates for gates in combinations)),
+            ]
+        )
+        if hardware == "zhenwu_m890":
+            overlap = pr_core + nightly_golden - hard_gated
+            example = [
+                "",
+                f"For Zhenwu M890, **{pr_core} PR core + {nightly_golden} Nightly with golden"
+                f" − {overlap} in both = {hard_gated} hard-gated** out of {total} ({hard_gate_rate:.1%}).",
+            ]
+            if pr_on_change:
+                on_change_with_gate = sum(
+                    "PR on-change" in gates and bool(gates & hard_gate_lanes)
+                    for gates in combinations
+                )
+                on_change_with_nightly = sum(
+                    {"PR on-change", "nightly_golden"} <= gates
+                    for gates in combinations
+                )
+                example.append(
+                    f"The {pr_on_change} PR on-change combinations include"
+                    f" **{on_change_with_gate} with a hard gate** ({on_change_with_nightly} via Nightly) and"
+                    f" **{pr_on_change - on_change_with_gate} with conditional PR coverage only**."
+                )
+    return (
+        _render_md_table(
+            [
+                "Hardware",
+                "Defined",
+                "PR core",
+                "PR on-change",
+                "Nightly with golden",
+                "Hard-gated",
+                "Static only",
+            ],
+            rows,
+        )
+        + example
+    )
+
+
 def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
@@ -5903,9 +5962,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     ).as_posix()
 
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
+    hard_gated_810e_policies: set[str] = set()
 
     fast_rows: list[list[str]] = []
-    for entry, _replaces, resolved in select._recipe_entries("", "fast_sanity"):
+    for entry, resolved in select._recipe_entries("", "fast_sanity", hardware=None):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5913,12 +5973,14 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
         pr_mode = (
             "PR core"
             if pol_doc.get("tiers", {}).get("fast_sanity", {}).get("pr_default", True)
             else "PR on-change"
         )
+        gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
+        if pr_mode == "PR core" and resolved["hardware"] == "zhenwu_810e":
+            hard_gated_810e_policies.add(entry["key"])
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5936,7 +5998,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     nightly_rows: list[list[str]] = []
-    for entry, replaces, resolved in select._recipe_entries("", "model_sanity"):
+    for entry, resolved in select._recipe_entries("", "model_sanity", hardware=None):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5944,12 +6006,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("model_sanity")
-        replaces_text = (
-            ", ".join(_md_code(case_id) for case_id in replaces)
-            if replaces
-            else _md_code("none")
-        )
+        gates = gate_tiers_by_key.setdefault(gate_key, set())
+        gates.add("model_sanity")
+        if model_sanity_has_accuracy_golden(pol_doc, resolved):
+            gates.add("nightly_golden")
+            if resolved["hardware"] == "zhenwu_810e":
+                hard_gated_810e_policies.add(entry["key"])
         nightly_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5962,12 +6024,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_model_sanity_stages(pol_doc),
-                replaces_text,
                 _format_flags_and_env(resolved["flags"], resolved["server_env"]),
             ]
         )
 
     catalog_rows: list[list[str]] = []
+    catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}
     recipes_root = REPO_ROOT / "tests" / "ppu" / "recipes"
     if recipes_root.is_dir():
         recipe_files = sorted(
@@ -5990,7 +6052,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     item["hardware"],
                     preset_name,
                 )
-                tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
+                gates = gate_tiers_by_key.get(gate_key, set())
+                catalog_gates[gate_key] = gates
                 preset_cell = (
                     _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
@@ -6000,50 +6063,48 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
-                        _format_catalog_gate_tiers(tiers),
+                        _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
                             resolved["flags"], resolved["server_env"]
                         ),
                     ]
                 )
 
-    catalog = json.loads(select.CATALOG.read_text(encoding="utf-8"))
-    acc_entries = select.build_accuracy_matrix(catalog, "")["include"]
-    remaining_ids = set(select.scheduled_legacy_accuracy_cases(acc_entries))
-    legacy_rows: list[list[str]] = []
-    for item in sorted(
-        (e for e in acc_entries if e["case_id"] in remaining_ids),
-        key=lambda e: e["case_id"],
-    ):
-        legacy_flags = _legacy_serve_flags(item.get("server_cmd") or [])
-        legacy_env = item.get("server_env") or {}
-        if legacy_flags or legacy_env:
-            serve_config = _format_flags_and_env(legacy_flags, legacy_env)
-        else:
-            serve_config = "built-in evaluator defaults"
-        legacy_rows.append(
-            [
-                _md_code(item["case_id"]),
-                f"{_md_code(item['board'])} / {item['ppu_count']}",
-                _md_code(item["model_id"]),
-                serve_config,
-            ]
-        )
-
     lines = [
         "<!-- Generated by `python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md`. Do not edit manually. -->",
         "",
         "# PPU Recipe CI Matrix",
         "",
-        "This document is generated from `tests/ppu/recipes/`, `tests/ppu/policy/models/`,",
-        "and `scripts/ci/ppu_e2e_models.json` using the same selector logic as GitHub Actions.",
+        "This document uses the GitHub Actions selector with `tests/ppu/recipes/`,",
+        "`tests/ppu/policy/models/`, and `tests/e2e/models/_golden/`.",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
+        "",
+        "## CI Coverage Summary",
+        "",
+        "Each combination is a recipe, hardware, variant, and preset.",
+        "",
+        "- **PR core** is the default `fast_sanity` selection for a general code PR (`pr_default: true`). PRs that change only Recipe, policy, golden, or probe files select the affected policies.",
+        "- **PR on-change** (`pr_default: false`) is selected when its Recipe, policy, golden, probe, model code, or applicable shared DP/EP code changes. Explicit selection or `ready-run-all-tests` can also include it.",
+        "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. An on-change combination contributes when it also has one of those gates.",
+        "- **Static only** counts combinations with catalog validation only.",
+        "",
+        "These counts describe configured Recipe CI.",
+        "",
+        *_render_ci_coverage_summary(catalog_gates),
+        *(
+            [
+                "",
+                f"Zhenwu 810E has **{len(hard_gated_810e_policies)} hard-gated policies** "
+                "when counting each policy once, even if its PR and Nightly presets differ.",
+            ]
+            if hard_gated_810e_policies
+            else []
+        ),
         "",
         "## Configuration Resolution Rules",
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **PR default tiering in `fast_sanity`**: Policies with `tiers.fast_sanity.pr_default: true` (default, labeled `PR core`) run on general code PRs; derived policies with `pr_default: false` (`PR on-change`) wake up when their recipe/policy/golden/probe or model-specific code changes, when explicitly requested, or when `ready-run-all-tests` is set. Recipe/policy/golden/probe-only PRs prune unrelated models and run only the affected policies.",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `decode`, `decode_ep`, `dp_ep_low_latency`, or `pd_prefill`/`pd_decode`) are not applied unless explicitly selected by a policy or `--preset`.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
@@ -6084,7 +6145,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     "Preset",
                     "Features",
                     "Stages",
-                    "Replaces legacy",
                     "Effective serve flags",
                 ],
                 nightly_rows,
@@ -6121,28 +6181,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
     else:
         lines.append("_None._")
-
-    lines.extend(
-        [
-            "",
-            "## Nightly CI — Remaining Legacy Accuracy Cases",
-            "",
-            "These entries in `scripts/ci/ppu_e2e_models.json` still run in scheduled Nightly",
-            "until replaced by a model policy's `replaces_legacy_cases` declaration.",
-            "",
-        ]
-    )
-    if legacy_rows:
-        lines.extend(
-            _render_md_table(
-                ["Case ID", "Board / Cards", "Model ID", "Serve config"],
-                legacy_rows,
-            )
-        )
-    else:
-        lines.append(
-            "_None — all scheduled Nightly accuracy cases have migrated to recipes._"
-        )
 
     rendered = "\n".join(lines) + "\n"
     redact_and_verify_public_payload(rendered, allow_loopback=True)
@@ -6540,7 +6578,7 @@ def render_resolved_diff_markdown(
                 "",
                 "- [ ] **Preserved capabilities & intentional command diff**: Required serving capabilities (topology/parallelism, quantization/KV dtype, tool-call & reasoning parsers, speculative decoding) are preserved, and every `base -> head` change above is intentional.",
                 "- [ ] **Behavioral assertion beyond HTTP 200**: Verified non-empty generation (`content` or `reasoning_content`), complete SSE `[DONE]` framing, and/or bounded GSM8K accuracy.",
-                "- [ ] **Legacy deduplication & verification links**: Updated `replaces_legacy_cases`, ran `ppu_recipe.py validate --all` + `render-matrix --check`, and linked verification evidence.",
+                "- [ ] **Recipe gates & verification links**: Ran `ppu_recipe.py validate --all` + `render-matrix --check`, preserved the Recipe accuracy golden and sampling contract, and linked verification evidence.",
             ]
         )
 

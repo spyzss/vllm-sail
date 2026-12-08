@@ -110,16 +110,12 @@ jobs runs PPU inference or `tests/e2e`.
 The PR recipe job runs every model policy with a `fast_sanity` tier by default.
 PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
 through the manual PPU debug workflow.
-The registered accuracy nightly runs `model_sanity` (including GSM8K and
-micro-E2E). When recipes are enabled, scheduled Nightly skips the legacy
-accuracy cases covered by recipes. Other cases still run on the legacy lane.
-With recipes disabled, the full legacy matrix runs; manual legacy case
-selection is unchanged.
-Each replacement is declared in the model policy's `replaces_legacy_cases`
-list and requires a matching legacy accuracy case and a `model_sanity` tier.
-See [PPU Recipe CI Matrix](../../tests/ppu/README.md) for the generated table
-of active PR `fast_sanity`, Nightly `model_sanity`, and remaining legacy
-Nightly configurations.
+Nightly runs Recipe `model_sanity` (GSM8K and micro-E2E). Set
+`PPU_RECIPE_PUBLIC_ENABLED=true`; there is no fallback when Recipe CI is disabled.
+Leave `models` blank or use `recipe:all` for all runnable policies, or select a
+subset with `recipe:<slug1,slug2>`. The optional `light_perf:deepseek-v4.1-flash`
+lane requires wheels from the same run. See the [Recipe CI matrix](../../tests/ppu/README.md)
+for PR and Nightly policy coverage.
 
 The runner administrator must
 set `PPU_CI_PRIVATE_RESULTS_ROOT` in the runner service environment on every
@@ -132,6 +128,11 @@ subdirectory. Retained directories and files use modes `0700` and `0600`.
 Set an operator-managed cleanup policy based on the baseline comparison window
 and available space; remove expired run attempts and abandoned staging directories
 only when no writer is active.
+
+For K8s pin UT failures, mount the same private results storage and set
+`PPU_CI_PRIVATE_RESULTS_ROOT` inside the Actions job container. Failed
+attempts retain available worker and cluster logs under
+`vllm-sail/<run_id>-<attempt>/pin_ut/main-verified/` in that root.
 
 The console, job summary, and downloadable summary report the recipe outcome,
 retention status (`retained`, `not_configured`, or `failed`), and an allowlisted
