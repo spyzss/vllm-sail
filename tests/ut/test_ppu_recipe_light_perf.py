@@ -78,9 +78,6 @@ def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
         "--gpu-memory-utilization=0.85"
     ]
     assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
-        "prefill_4k=4096",
-        "prefill_16k=16384",
-        "prefill_64k=65536",
         "prefill_100k=102400",
     ]
 
