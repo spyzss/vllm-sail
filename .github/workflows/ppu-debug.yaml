@@ -109,7 +109,7 @@ jobs:
           retention-days: 14
 
   offline-upstream-reuse:
-    name: ${{ inputs.reuse_module != '' && format('Offline upstream reuse (M890, {0})', inputs.reuse_module) || 'Offline upstream reuse (M890 single card)' }}
+    name: Offline upstream reuse (M890 single card)
     needs: prepare-reuse-deps
     runs-on: 8-ppu-m890p
     timeout-minutes: ${{ inputs.reuse_module != '' && 165 || 120 }}

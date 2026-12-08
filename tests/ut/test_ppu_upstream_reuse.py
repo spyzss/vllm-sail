@@ -17,20 +17,23 @@ def write_file(root, path, contents):
     target.write_text(contents, encoding="utf-8")
 
 
-def run_reuse(root, modules, selected=""):
+def run_reuse(root, modules, selected="", batch=False):
     for name, files in modules.items():
         write_file(root, f"modules/{name}.json", json.dumps(files))
+    args = [
+        sys.executable,
+        str(RUNNER),
+        "--modules-dir",
+        "modules",
+        "--module",
+        selected,
+        "--results-dir",
+        "results",
+    ]
+    if batch:
+        args.append("--batch-module")
     return subprocess.run(
-        [
-            sys.executable,
-            str(RUNNER),
-            "--modules-dir",
-            "modules",
-            "--module",
-            selected,
-            "--results-dir",
-            "results",
-        ],
+        args,
         cwd=root,
         env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
         capture_output=True,
@@ -101,6 +104,24 @@ def test_runs_entire_selected_files_and_shared_fixtures(tmp_path):
     assert {
         path: result["passed"] for path, result in read_results(tmp_path).items()
     } == {kv: 3, other: 1}
+
+
+def test_matrix_job_runs_only_its_module_in_one_batch(tmp_path):
+    kv = ["tests/test_cache_read.py", "tests/test_cache_write.py"]
+    other = "tests/test_prefix.py"
+    for path in kv:
+        write_file(tmp_path, path, "def test_ok():\n    pass\n")
+    write_file(tmp_path, other, "raise RuntimeError('other module')\n")
+    result = run_reuse(
+        tmp_path,
+        {"kv_cache": kv, "prefix_cache": [other]},
+        selected="kv_cache",
+        batch=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(read_results(tmp_path)) == kv
+    assert result.stdout.count("Running whole upstream files: ") == 1
+    assert f"Running whole upstream files: {', '.join(kv)}" in result.stdout
 
 
 def test_diagnostic_keeps_running_after_collection_error_and_crash(tmp_path):

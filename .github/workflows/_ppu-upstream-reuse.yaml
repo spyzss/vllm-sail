@@ -28,8 +28,64 @@ permissions:
 cache-mode: none
 
 jobs:
+  select-modules:
+    name: Select upstream reuse modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      modules: ${{ steps.modules.outputs.names }}
+    steps:
+      - name: Check out the module lists
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_head_sha || github.sha }}
+          sparse-checkout: tests/upstream_reuse/modules/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Select modules from the JSON lists
+        id: modules
+        env:
+          REQUESTED_MODULE: ${{ inputs.reuse_module }}
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          directory = Path("tests/upstream_reuse/modules")
+          if directory.resolve() != directory.absolute() or not directory.is_dir():
+              raise SystemExit("Expected an upstream reuse module directory")
+          names = []
+          for path in sorted(directory.glob("*.json")):
+              if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[a-z][a-z0-9_]*", path.stem):
+                  raise SystemExit("Invalid upstream reuse module list")
+              names.append(path.stem)
+          requested = os.environ["REQUESTED_MODULE"]
+          if requested:
+              if requested not in names:
+                  raise SystemExit("Requested upstream reuse module is unavailable")
+              names = [requested]
+          if not names:
+              raise SystemExit("No upstream reuse module lists found")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("names=" + json.dumps(names), file=out)
+          print("Upstream reuse modules: " + ", ".join(names))
+          PY
+
   upstream-reuse:
-    name: ${{ inputs.reuse_module != '' && format('Upstream reuse (M890, {0})', inputs.reuse_module) || 'Upstream reuse (M890 single card)' }}
+    name: Upstream reuse (${{ matrix.module }})
+    needs: select-modules
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.select-modules.outputs.modules) }}
     runs-on: sail-cluster
     timeout-minutes: ${{ inputs.reuse_module != '' && 210 || 120 }}
     container:
@@ -40,7 +96,11 @@ jobs:
     steps:
       - name: Prepare private runtime directories and masked K8s log_dir
         id: runtime
+        env:
+          MODULE_NAME: ${{ matrix.module }}
         run: |
+          [[ "$MODULE_NAME" =~ ^[a-z][a-z0-9_]*$ ]]
+          module_slug="${MODULE_NAME//_/-}"
           if command -v python3 >/dev/null 2>&1; then
             log_dir="$(python3 -c 'import os, tempfile; p = os.path.realpath(tempfile.mkdtemp(prefix="ppu-k8s-log-")); os.chmod(p, 0o700); print(p)')"
             art_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
@@ -56,13 +116,13 @@ jobs:
           echo "::add-mask::${art_nonce}"
 
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-reuse-artifacts.XXXXXX")"
-          source_rel=".ppu-reuse-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          source_rel=".ppu-reuse-source-${module_slug}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
-          trusted_rel=".ppu-reuse-trusted-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trusted_rel=".ppu-reuse-trusted-${module_slug}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
-          wheels_rel=".ppu-reuse-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          wheels_rel=".ppu-reuse-wheels-${module_slug}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           wheels="${GITHUB_WORKSPACE}/${wheels_rel}"
-          upstream_rel=".ppu-reuse-upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          upstream_rel=".ppu-reuse-upstream-${module_slug}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           upstream="${GITHUB_WORKSPACE}/${upstream_rel}"
           mkdir -p "${wheels}"
           {
@@ -241,7 +301,8 @@ jobs:
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
-          PPU_CI_REUSE_MODULE: ${{ inputs.reuse_module }}
+          PPU_CI_REUSE_MODULE: ${{ matrix.module }}
+          PPU_CI_REUSE_BATCH_MODULE: ${{ inputs.pr_mode || inputs.reuse_module == '' }}
         with:
           namespace: ppu-sched
           nnodes: 0
@@ -581,7 +642,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.module }}
           path: |
             ${{ steps.runtime.outputs.artifacts }}/**
             ${{ steps.runtime.outputs.wheels }}/wheel-manifest.json

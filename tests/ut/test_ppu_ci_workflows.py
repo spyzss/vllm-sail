@@ -772,7 +772,10 @@ def test_debug_structure():
     stage = jobs["prepare-reuse-deps"]["steps"]
     assert stage[0]["with"]["sparse-checkout"] == "scripts/ci/ppu_upstream_reuse.sh"
     assert "--stage-offline-deps" in stage[1]["run"]
-    assert "inputs.reuse_module" in jobs["offline-upstream-reuse"]["name"]
+    assert (
+        jobs["offline-upstream-reuse"]["name"]
+        == "Offline upstream reuse (M890 single card)"
+    )
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
@@ -3812,6 +3815,37 @@ def test_upstream_reuse_job_log_groups_collected_file_results(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("requested", ["", "prefix_cache", "unknown"])
+def test_upstream_reuse_matrix_follows_module_lists(tmp_path, requested):
+    selection = workflow("_ppu-upstream-reuse.yaml")["jobs"]["select-modules"]
+    assert selection["runs-on"] == "ubuntu-latest"
+    assert checkouts(selection)[0]["with"]["ref"] == EXPECTED_SHA
+    assert selection["outputs"] == {"modules": "${{ steps.modules.outputs.names }}"}
+    step = next(s for s in selection["steps"] if s.get("id") == "modules")
+    directory = tmp_path / "tests/upstream_reuse/modules"
+    directory.mkdir(parents=True)
+    names = ["kv_cache", "prefix_cache", "third_module"]
+    for name in names:
+        (directory / f"{name}.json").write_text('["tests/test_cache.py"]\n')
+    output = tmp_path / "out"
+    result = subprocess.run(
+        ["bash", "-eu", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "REQUESTED_MODULE": requested, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if requested == "unknown":
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(output.read_text().removeprefix("names=")) == (
+            [requested] if requested else names
+        )
+
+
 def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     config = workflow("_ppu-upstream-reuse.yaml")
     assert set(config[True]) == {"workflow_call"}
@@ -3822,12 +3856,17 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "wheel_source_sha",
         "reuse_module",
     }
-    assert set(config["jobs"]) == {"upstream-reuse"}
+    assert set(config["jobs"]) == {"select-modules", "upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    assert "strategy" not in job
-    assert "format('Upstream reuse (M890, {0})', inputs.reuse_module)" in job["name"]
+    assert job["needs"] == "select-modules"
+    assert job["name"] == "Upstream reuse (${{ matrix.module }})"
+    assert job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"module": "${{ fromJSON(needs.select-modules.outputs.modules) }}"},
+    }
+    assert job["steps"][0]["env"]["MODULE_NAME"] == "${{ matrix.module }}"
     assert "GIT_CONFIG_GLOBAL" not in job["steps"][0]["run"]
     assert "mktemp" in job["steps"][0]["run"]
     upstream = checkouts(job)[2]
@@ -3857,7 +3896,10 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}"
     )
     assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
-    assert runtime["env"]["PPU_CI_REUSE_MODULE"] == "${{ inputs.reuse_module }}"
+    assert runtime["env"]["PPU_CI_REUSE_MODULE"] == "${{ matrix.module }}"
+    assert runtime["env"]["PPU_CI_REUSE_BATCH_MODULE"] == (
+        "${{ inputs.pr_mode || inputs.reuse_module == '' }}"
+    )
     assert not any("TOKEN" in key or "IMAGE" in key for key in runtime["env"])
     download = next(
         s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4"
@@ -3869,7 +3911,9 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     )
     assert upload["if"] == "always()"
     assert upload["uses"] == "actions/upload-artifact@v4"
-    assert "github.run_attempt" in upload["with"]["name"]
+    assert upload["with"]["name"] == (
+        "ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.module }}"
+    )
     jobs = workflow("ppu-build-and-test.yaml")["jobs"]
     runtime_ok = "needs.runtime-image.result == 'success' &&"
     assert jobs["upstream-reuse"]["if"] == (

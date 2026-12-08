@@ -152,7 +152,7 @@ were produced, even when a failed recipe did not write a result summary.
 
 ### Upstream test reuse
 
-Upstream reuse runs the configured modules on one M890 card. Each
+Each upstream reuse module runs on one M890 card. Its
 [module list](../../tests/upstream_reuse/modules) is a JSON array of
 upstream-relative pytest file paths. Pytest runs every test and parameter
 variant in each listed file from the checkout matching the validated vLLM
@@ -166,13 +166,14 @@ Missing paths, collection errors, test failures, timeouts and modules with
 zero actual passes fail the PR gate. The job retains per-file results,
 pytest logs, JUnit XML and runtime identity.
 
-PR CI uses a connected K8s Pod with read-only Hugging Face model and checkpoint
-caches. The runner executes the modules in sequence. The Actions log groups
-per-file results and counts by module. In **PPU debug**, select `upstream-reuse` and
-supply the wheel build run ID and SAIL SHA from the wheel manifest. Set
-`reuse_module` to a module name such as `kv_cache` to display the module in the
-job name and run its files in separate pytest processes. This keeps diagnostics
-available for the remaining files after a test crashes or times out. Enable
+PR CI and connected **PPU debug** runs schedule one M890 single-card job per
+module. The jobs can run in parallel and use the same wheel artifact and
+read-only Hugging Face model and checkpoint caches. Each job reports its
+module's per-file results and counts. In **PPU debug**, select `upstream-reuse`
+and supply the wheel build run ID and SAIL SHA from the wheel manifest. Set
+`reuse_module` to a module name such as `kv_cache` to run that job in diagnostic
+mode with separate pytest processes per file. This keeps diagnostics available
+for the remaining files after a test crashes or times out. Enable
 `reuse_offline` to run in a Docker container with networking disabled and the
 pytest dependency staged before container startup.
 

@@ -187,6 +187,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modules-dir", type=Path, required=True)
     parser.add_argument("--module", default="")
+    parser.add_argument(
+        "--batch-module",
+        action="store_true",
+        help="Run a selected module in one pytest process",
+    )
     parser.add_argument("--results-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -212,15 +217,14 @@ def main() -> int:
 
     save_results()
     failed = False
+    isolate = bool(args.module) and not args.batch_module
     with tempfile.TemporaryDirectory(prefix="reuse-pytest-") as temp:
         for module, paths in modules.items():
             print(f"=== Upstream reuse module {module} ({len(paths)} files) ===")
             runnable = [path for path in paths if results[path]["status"] == "pending"]
-            batches = [[path] for path in runnable] if args.module else [runnable]
+            batches = [[path] for path in runnable] if isolate else [runnable]
             for batch in filter(None, batches):
-                batch_results = run_files(
-                    batch, Path(temp), reports, isolate=bool(args.module)
-                )
+                batch_results = run_files(batch, Path(temp), reports, isolate=isolate)
                 failed |= any(
                     result["exit_code"] not in (0, 5)
                     for result in batch_results.values()
