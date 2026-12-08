@@ -49,6 +49,10 @@ Modules, and why each is import-on-install like the rest of the framework:
   ``Qwen4MoeForConditionalGeneration`` alias onto the 0.34 pin so
   Qwen4-35B-A3B v1.0 checkpoints load; no-op once the pin advances (the
   upstream registry entry doubles as the version gate).
+* ``qwen4_exp_logits_local`` — ports upstream #61018's
+  ``compute_logits_local`` onto Qwen4ExpForCausalLM so
+  ``--enable-batch-sharded-sampling`` works on the 0.34 pin; no-op once
+  the pin advances (the method's presence doubles as the version gate).
 * ``step5_dsa_backend`` — admits SM 8.x PPU to Step5 DSA and runs upstream's
   Triton indexer scorer there, since PPU FlashInfer has no ``attn_scores``;
   resolves the region top-k to PPU DeepSelect or ``per_row``.
@@ -94,6 +98,7 @@ from vllm_sail.patch.enhancement.models import (
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401
     qwen4_moe_alias,  # noqa: F401
+    qwen4_exp_logits_local,  # noqa: F401
     step5_dsa_backend,  # noqa: F401
     step5_indexer_fp16,  # noqa: F401
     step5_mtp,  # noqa: F401
