@@ -47,6 +47,8 @@ EXTRA = {
         "results/measurement.json",
         "results/prefill.json",
         "results/prefill.log",
+        "results/decode.json",
+        "results/decode.log",
     },
 }.get(TIER, set())
 

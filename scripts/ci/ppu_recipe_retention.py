@@ -26,6 +26,8 @@ LIGHT_PERF_FILES = (
     "results/measurement.json",
     "results/prefill.json",
     "results/prefill.log",
+    "results/decode.json",
+    "results/decode.log",
 )
 PIN_UT_WORKER_LOGS = ("environment.log", "pin-ut.log")
 PIN_UT_CLUSTER_LOGS = ("stage.log", "submit.log", "cleanup.log", "summary.log")

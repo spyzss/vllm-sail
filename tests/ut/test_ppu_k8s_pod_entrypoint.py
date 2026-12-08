@@ -282,6 +282,8 @@ if [[ "$TIER" == model_sanity ]]; then
   echo '{}' > "$RESULTS_DIR/results/gsm8k.pending-review.json"
 else
   echo '{}' > "$RESULTS_DIR/results/measurement.json"
+  echo '[]' > "$RESULTS_DIR/results/decode.json"
+  echo 'decode timing' > "$RESULTS_DIR/results/decode.log"
 fi
 """,
     )
@@ -351,6 +353,30 @@ fi
     name = "gsm8k.pending-review.json" if tier == "model_sanity" else "measurement.json"
     for path in (f"results/{name}", "runtime-fingerprint.json", "results/summary.json"):
         assert json.loads((output / path).read_bytes()) == {}
+    if tier == "light_perf":
+        retention = tmp_path / "retained"
+        retention.mkdir(mode=0o700)
+        subprocess.run(
+            [sys.executable, "-I", str(ROOT / "scripts/ci/ppu_recipe_retention.py")],
+            env={
+                **os.environ,
+                "PPU_CI_PRIVATE_RESULTS_ROOT": str(retention),
+                "PPU_CI_ARTIFACT_DIR": str(output),
+                "PPU_CI_SOURCE_SHA": SAIL_SHA,
+                "TIER": tier,
+                "MODEL_KEY": "test-decode",
+                "RECIPE_OUTCOME": "success",
+                "GITHUB_RUN_ID": "100",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_WORKSPACE": str(staged),
+                "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+                "GITHUB_OUTPUT": str(tmp_path / "retention-output"),
+            },
+            check=True,
+        )
+        retained = retention / "vllm-sail/100-1/light_perf/test-decode"
+        assert (retained / "decode.json").read_bytes() == b"[]\n"
+        assert (retained / "decode.log").read_bytes() == b"decode timing\n"
 
 
 def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
