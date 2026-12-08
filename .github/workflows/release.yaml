@@ -30,6 +30,11 @@ on:
         description: 'Existing tag on the selected source commit; blank uses the triggering tag or a release tag on HEAD'
         type: string
         required: false
+      pytorch_sail_arch:
+        description: 'Semicolon-separated HG architectures for the release build; blank uses ppu_15;ppu_10;ppu_17'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -95,6 +100,10 @@ jobs:
       PCCL_URL: ${{ needs.prepare.outputs.pccl_url }}
       PCCL_PATH: /usr/local/pccl
       TORCH_VERSION: ${{ fromJSON(needs.prepare.outputs.configuration).torch_version }}
+      # V900 (ppu_17) wheels are part of the release matrix since the
+      # V900 support landed; tag-triggered runs get the same arch list as
+      # dispatch runs with a blank input, mirroring _ppu-build.yaml.
+      PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10;ppu_17' }}
     steps:
       - uses: actions/checkout@v4
         with:
