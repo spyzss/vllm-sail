@@ -5065,7 +5065,8 @@ def _validate_stage_cache_rules(
 
 
 def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
-    fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
+    limits = {"max_model_len", "max_num_batched_tokens", "max_num_seqs"}
+    required = limits | {"cases"}
     _check_keys(
         groups,
         allowed={"prefill", "decode"},
@@ -5078,13 +5079,19 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
         label = f"{context}.groups.{group}"
         config = _check_keys(
             raw,
-            allowed=fields,
-            required=fields,
+            allowed=required | {"gpu_memory_utilization"},
+            required=required,
             context=label,
         )
-        for key in config.keys() - {"cases"}:
+        for key in limits:
             if type(config[key]) is not int or config[key] < 1:
                 raise ValidationError(f"{label}.{key} must be a positive integer")
+        if "gpu_memory_utilization" in config:
+            utilization = config["gpu_memory_utilization"]
+            if type(utilization) not in (float, int) or not 0 < utilization <= 1:
+                raise ValidationError(
+                    f"{label}.gpu_memory_utilization must be a number in (0, 1]"
+                )
         cases = _check_str_list(config["cases"], context=f"{label}.cases")
         if group == "decode" and cases != [
             "decode_128=128*1@4097",

@@ -11,6 +11,8 @@ tiers:
   light_perf:
     groups:
       prefill:
+        # Leave device memory for the 100K Engram all-gather during forward.
+        gpu_memory_utilization: 0.85
         max_model_len: 102528
         max_num_batched_tokens: 102528
         max_num_seqs: 1

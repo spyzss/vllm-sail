@@ -74,12 +74,26 @@ def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
         arg.startswith("--kv-cache-memory-bytes") for arg in commands["prefill"]
     )
     prefill = commands["prefill"]
+    assert [arg for arg in prefill if arg.startswith("--gpu-memory-utilization")] == [
+        "--gpu-memory-utilization=0.85"
+    ]
     assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
         "prefill_4k=4096",
         "prefill_16k=16384",
         "prefill_64k=65536",
         "prefill_100k=102400",
     ]
+
+
+@pytest.mark.parametrize("utilization", [0, 1.01, True, "0.85", float("nan")])
+def test_policy_rejects_invalid_light_perf_memory_utilization(modules, utilization):
+    recipe, _ = modules
+    policy = recipe._load_yaml(POLICY)
+    group = policy["tiers"]["light_perf"]["groups"]["prefill"]
+    group["gpu_memory_utilization"] = utilization
+
+    with pytest.raises(recipe.ValidationError, match="gpu_memory_utilization"):
+        recipe.validate_policy_structure(policy, context="light_perf")
 
 
 def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
@@ -226,6 +240,9 @@ def test_run_uses_current_recipe_for_comparison_and_capture(
 ):
     recipe, runner = modules
     policy = recipe._load_yaml(POLICY)
+    del policy["tiers"]["light_perf"]["groups"]["prefill"]["gpu_memory_utilization"]
+    policy_path = tmp_path / POLICY.name
+    policy_path.write_text(yaml.safe_dump(policy))
     serving = recipe._load_yaml(ROOT / policy["recipe"])
     flags = serving["model"]["base_args"]
     flags[flags.index("--gpu-memory-utilization") + 1] = "0.85"
@@ -285,7 +302,7 @@ def test_run_uses_current_recipe_for_comparison_and_capture(
     )
     args = SimpleNamespace(
         recipe=recipe_path,
-        policy=POLICY,
+        policy=policy_path,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
         capture_baseline=False,
