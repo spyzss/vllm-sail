@@ -188,6 +188,12 @@ VLLM_PLUGINS='' VLLM_TARGET_DEVICE=cpu VLLM_SOURCE_ROOT=/path/to/pinned/vllm \
   --upstream-reuse-report-dir=/path/to/reuse-report
 ```
 
+The CI launcher first inventories the exact upstream checkout, collects all
+active entries, and freezes `plan.json` before executing any test. Each execution
+must collect the same ordered node IDs as its frozen plan. The current reviewed
+manifest remains the default selection; automatic discovery does not silently
+add candidate files to the PR gate or remove reviewed entries.
+
 Strict reuse requires each active entry to collect its declared minimum and
 actually pass at least one upstream case. Missing dependencies, import errors,
 empty runs and undeclared skips fail CI. Parked entries do not count as coverage.
@@ -199,9 +205,48 @@ embedding-dimension cases that require Hugging Face model configuration. The
 39 remaining cases run offline without Hub cache dependencies and are required
 by the gate. This does not qualify either embedding model's support.
 
+Artifacts include `inventory.json`, `plan.json`, `report.json`, `coverage.json`,
+and per-entry collection/execution logs, observations and JUnit. Collection
+records actual parameters and resolved fixture declarations when pytest exposes
+them; opaque parameter descriptions and dynamic fixture dependencies are not
+semantic coverage proofs. A removed reviewed file is reported as a coverage
+change, while import errors and timeouts remain unclassified failures rather
+than automatically becoming infrastructure errors. Every incomplete required
+entry still blocks the execution gate.
+
+The separate [upstream qualification workflow](../../.github/workflows/ppu-upstream-qualification.yaml)
+accepts an immutable tested SAIL SHA, its matching wheel artifact and explicit
+comma-separated test directories such as `tests/v1/core`. The tested checkout
+supplies the upstream pin; arbitrary upstream branches are not accepted.
+Candidate mode retains reviewed active entries and adds discovered files from
+the requested suites without reactivating parked entries. This manual workflow
+does not replace the ordinary PR gate or automatically update the upstream pin.
+
+A prior baseline can be supplied to the runner with `--baseline`. Regression
+mode retains its selection and requires the same upstream revision. Candidate
+mode uses the current reviewed selection and requested suites, then compares
+its actual nodes with the prior plan. New or removed nodes and content-based
+rename suggestions are review evidence, not proof of semantic equivalence.
+After reviewing a successful run, create a new immutable local baseline:
+
+```bash
+python scripts/ci/ppu_upstream_reuse_plan.py promote \
+  --plan /path/to/reuse/plan.json --report /path/to/reuse/report.json \
+  --output /path/to/new-baseline.json --reviewer "$REVIEWER" \
+  --previous-baseline /path/to/previous-baseline.json --approve-coverage
+```
+
+Omit `--previous-baseline` for first admission. Coverage removal requires explicit
+approval; changed source fingerprints alone do not block promotion. Failure,
+all-skipped execution, inconsistent identities or incomplete node evidence do.
+Promotion never overwrites an existing baseline and is not run automatically by
+CI. The baseline is an execution/approval record, not a PPU capability claim.
+
 The PPU pipeline consumes validated wheels for single-card M890 reuse, records
 source/wheel/upstream identities and verifies installed-package imports and the
-SDK/Torch stack. 810E is explicitly deferred because no CI runner is available.
+SDK/Torch stack. Direct PPU execution requires the validated runtime identity
+produced by the wheel-consuming launcher. 810E is explicitly deferred because
+no CI runner is available.
 The authorized `/ci run` dispatcher uses default-branch workflow definitions;
 new reusable-job wiring becomes active after merge. Before merge, the existing
 `ci-preview` PR path can execute the changed pipeline for validation. Neither a

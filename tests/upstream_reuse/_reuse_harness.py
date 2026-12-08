@@ -589,7 +589,7 @@ def strict_result_error(entry: ReuseEntry, result: RunResult) -> str | None:
 # ---------------------------------------------------------------------------
 # Upstream test runner
 # ---------------------------------------------------------------------------
-RUNTIME_BOOTSTRAP = """\
+RUNTIME_SETUP = """\
 import importlib
 import json
 import os
@@ -614,8 +614,8 @@ if target in capabilities:
         raise RuntimeError(f"upstream reuse target {target} requires {capabilities[target]}")
 print("upstream reuse runtime: " + json.dumps(runtime), flush=True)
 import pytest
-raise SystemExit(pytest.main(sys.argv[1:]))
 """
+RUNTIME_BOOTSTRAP = RUNTIME_SETUP + "raise SystemExit(pytest.main(sys.argv[1:]))\n"
 
 
 class UpstreamRunner:

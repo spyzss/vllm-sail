@@ -4,7 +4,8 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-# shellcheck source=scripts/ci/ppu_ci_deps.sh
+# Staged hooks omit the shared helper, which is checked separately.
+# shellcheck source=/dev/null
 source "${ROOT_DIR}/scripts/ci/ppu_ci_deps.sh"
 : "${WHEELS_DIR:?WHEELS_DIR is required}"
 : "${REUSE_RESULTS_DIR:?REUSE_RESULTS_DIR is required}"
@@ -63,9 +64,11 @@ python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
 python - <<'PY'
 import json
 import os
+import sys
 from pathlib import Path
 
 import numba
+import pytest
 import tblib
 import torch
 import torchvision
@@ -102,6 +105,8 @@ identity = {
     "platform": type(current_platform).__name__,
     "is_ppu": current_platform.is_ppu(),
     "cuda_available": torch.cuda.is_available(),
+    "python_version": sys.version.split()[0],
+    "pytest_version": pytest.__version__,
     "torch_version": str(torch.__version__),
     "torchvision_version": str(torchvision.__version__),
     "numba_version": str(numba.__version__),
@@ -119,7 +124,33 @@ cp -a "${ROOT_DIR}/tests" "${WORK_DIR}/tests"
 cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
 # The harness tests also check the manifest and its offline config fixtures.
 python -m pytest tests/ut/test_upstream_reuse_harness.py -q
-python -m pytest tests/upstream_reuse -q -rs -m upstream_source \
-    --require-upstream-source --strict-upstream-reuse \
-    --upstream-reuse-target=890p --upstream-reuse-report-dir=/artifacts/reuse \
+python -m pytest tests/upstream_reuse/test_reuse_direct.py -q \
+    --require-upstream-source \
+    -k 'test_manifest_file_is_present or test_manifest_entries_are_well_formed or test_direct_entries_carry_no_adaptation_knobs or test_manifest_covers_both_modes'
+reuse_mode="${PPU_CI_REUSE_MODE:-regression}"
+reuse_scopes="${PPU_CI_REUSE_SCOPES:-}"
+args=(
+    run --root "${VLLM_SOURCE_ROOT}" --results-dir "${REUSE_RESULTS_DIR}"
+    --target 890p --mode "${reuse_mode}"
+    --upstream-sha "${EXPECTED_VLLM_COMMIT}"
+    --sail-sha "${EXPECTED_SAIL_COMMIT}"
+    --tested-sail-sha "${TESTED_SAIL_COMMIT}"
+)
+if [[ "${reuse_mode}" == "candidate" ]]; then
+    [[ -n "${reuse_scopes}" && "${reuse_scopes}" != ,* && "${reuse_scopes}" != *, && "${reuse_scopes}" != *,,* ]] || {
+        printf 'Candidate reuse requires non-empty test scopes\n' >&2
+        exit 2
+    }
+    IFS=',' read -r -a scopes <<< "${reuse_scopes}"
+    for scope in "${scopes[@]}"; do
+        args+=(--scope "${scope}")
+    done
+elif [[ "${reuse_mode}" != "regression" || -n "${reuse_scopes}" ]]; then
+    printf 'Invalid upstream reuse mode or regression scopes\n' >&2
+    exit 2
+fi
+if [[ -n "${PPU_CI_REUSE_BASELINE:-}" ]]; then
+    args+=(--baseline "${PPU_CI_REUSE_BASELINE}")
+fi
+python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py" "${args[@]}" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"

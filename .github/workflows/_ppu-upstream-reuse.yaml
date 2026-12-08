@@ -17,6 +17,13 @@ on:
         description: Validated SAIL source of the reused wheels
         type: string
         default: ""
+      reuse_mode:
+        type: string
+        default: regression
+      reuse_scopes:
+        description: Comma-separated upstream tests/ directories for candidate qualification
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -82,6 +89,46 @@ jobs:
             if (process.env.ACTIONS_CACHE_MODE !== 'none') {
               core.setFailed('PPU CI requires cache-mode: none');
             }
+
+      - name: Validate upstream reuse inputs
+        id: reuse-inputs
+        env:
+          REUSE_MODE: ${{ inputs.reuse_mode }}
+          REUSE_SCOPES: ${{ inputs.reuse_scopes }}
+          TESTED_SAIL_SHA: ${{ inputs.pr_head_sha }}
+          WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+
+          mode = os.environ["REUSE_MODE"]
+          scopes = os.environ["REUSE_SCOPES"]
+          if mode not in {"regression", "candidate"}:
+              raise SystemExit("reuse_mode must be regression or candidate")
+          if mode == "regression" and scopes:
+              raise SystemExit("regression mode does not accept reuse_scopes")
+          if mode == "candidate":
+              if not scopes or any(
+                  ".." in scope or not re.fullmatch(
+                      r"tests/[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*",
+                      scope,
+                  )
+                  for scope in scopes.split(",")
+              ):
+                  raise SystemExit("candidate scopes must be relative tests/ directories")
+              tested_sha = os.environ["TESTED_SAIL_SHA"]
+              wheel_sha = os.environ["WHEEL_SOURCE_SHA"]
+              if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (tested_sha, wheel_sha)):
+                  raise SystemExit("candidate source and wheel commits must be full immutable SHAs")
+              if tested_sha != wheel_sha:
+                  raise SystemExit("candidate wheels must match the tested SAIL source")
+              if not re.fullmatch(r"[1-9][0-9]*", os.environ["BUILD_RUN_ID"]):
+                  raise SystemExit("candidate build_run_id must be a positive run ID")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"mode={mode}\nscopes={scopes}\n")
+          PY
 
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
@@ -230,6 +277,8 @@ jobs:
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
+          PPU_CI_REUSE_MODE: ${{ steps.reuse-inputs.outputs.mode }}
+          PPU_CI_REUSE_SCOPES: ${{ steps.reuse-inputs.outputs.scopes }}
         with:
           namespace: ppu-sched
           nnodes: 0
@@ -291,6 +340,9 @@ jobs:
               "reuse/runtime-identity.json",
               "reuse/pytest.log",
               "reuse/environment.log",
+              "reuse/inventory.json",
+              "reuse/plan.json",
+              "reuse/report.json",
           }
 
           if not LOG_DIR or not os.path.isdir(LOG_DIR) or os.path.islink(LOG_DIR):

@@ -1,0 +1,42 @@
+name: PPU upstream qualification
+run-name: "PPU upstream qualification: ${{ inputs.tested_sail_sha }} (build ${{ inputs.build_run_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tested_sail_sha:
+        description: Full 40-character SAIL commit containing the candidate upstream pin
+        required: true
+        type: string
+      wheel_source_sha:
+        description: Full SAIL commit recorded in the wheels; must equal tested_sail_sha
+        required: true
+        type: string
+      build_run_id:
+        description: Run ID supplying matching ppu-wheels-<run_id> and wheel-manifest.json
+        required: true
+        type: string
+      scopes:
+        description: Comma-separated upstream tests/ directories, e.g. tests/v1/core
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+jobs:
+  qualification:
+    name: PPU candidate qualification (M890 single card)
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-upstream-reuse.yaml
+    with:
+      pr_head_sha: ${{ inputs.tested_sail_sha }}
+      wheel_source_sha: ${{ inputs.wheel_source_sha }}
+      build_run_id: ${{ inputs.build_run_id }}
+      pr_mode: false
+      reuse_mode: candidate
+      reuse_scopes: ${{ inputs.scopes }}

@@ -375,6 +375,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "_ppu-model-tests.yaml",
         "_ppu-kernel-perf.yaml",
         "_ppu-upstream-reuse.yaml",
+        "ppu-upstream-qualification.yaml",
         "ppu-ops-tests.yaml",
         "ppu-debug.yaml",
         "kernel-perf-label.yaml",
@@ -4083,12 +4084,12 @@ def test_ut_and_reuse_leaves_prepare_verified_upstream_source(name, job_id, mode
     assert f'ppu_k8s_pod_entrypoint.sh" {mode}' in runtime["with"]["command"]
 
 
-def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
+def test_upstream_reuse_only_runs_in_the_authorized_pipeline_or_manual_qualification():
     texts = {path.name: path.read_text() for path in WORKFLOWS.glob("*.y*ml")}
     callers = {
         name for name, text in texts.items() if "_ppu-upstream-reuse.yaml" in text
     }
-    assert callers == {"ppu-build-and-test.yaml"}
+    assert callers == {"ppu-build-and-test.yaml", "ppu-upstream-qualification.yaml"}
     runners = {
         name
         for name, text in texts.items()
@@ -4107,6 +4108,8 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "pr_head_sha",
         "build_run_id",
         "wheel_source_sha",
+        "reuse_mode",
+        "reuse_scopes",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
@@ -4320,12 +4323,18 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
     assert "python -m pytest tests/ut/test_upstream_reuse_harness.py -q" in text
     for arg in (
-        "tests/upstream_reuse -q -rs -m upstream_source",
-        "--require-upstream-source --strict-upstream-reuse",
-        "--upstream-reuse-target=890p",
-        "--upstream-reuse-report-dir=/artifacts/reuse",
+        'run --root "${VLLM_SOURCE_ROOT}" --results-dir "${REUSE_RESULTS_DIR}"',
+        '--target 890p --mode "${reuse_mode}"',
+        '--upstream-sha "${EXPECTED_VLLM_COMMIT}"',
+        '--sail-sha "${EXPECTED_SAIL_COMMIT}"',
+        '--tested-sail-sha "${TESTED_SAIL_COMMIT}"',
+        'args+=(--scope "${scope}")',
+        'python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py" "${args[@]}"',
     ):
         assert arg in text
+    assert 'reuse_mode="${PPU_CI_REUSE_MODE:-regression}"' in text
+    assert 'reuse_scopes="${PPU_CI_REUSE_SCOPES:-}"' in text
+    assert "set -Eeuo pipefail" in text
 
 
 @pytest.mark.parametrize(
@@ -6059,6 +6068,9 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
                 "reuse/runtime-identity.json": b"{}\n",
                 "reuse/pytest.log": b"1 passed\n",
                 "reuse/environment.log": b"ok\n",
+                "reuse/inventory.json": b"{}\n",
+                "reuse/plan.json": b"{}\n",
+                "reuse/report.json": b"{}\n",
             },
             {
                 "reuse/runtime-identity.json": b"{}\n",
@@ -6197,6 +6209,19 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     _, miss_req_lines = _encode_tar(missing_req_files)
     res_req, _ = _run_case("miss_req", miss_req_lines, "success")
     assert res_req.returncode != 0
+    if wf_file == "_ppu-upstream-reuse.yaml":
+        for required in ("inventory", "plan", "report"):
+            rel = f"reuse/{required}.json"
+            _, incomplete = _encode_tar(
+                {name: content for name, content in valid_files.items() if name != rel}
+            )
+            result, _ = _run_case(f"missing_{required}", incomplete)
+            assert result.returncode != 0
+            assert rel in result.stderr
+            # Incomplete failure diagnostics must still be downloadable.
+            result, artifacts = _run_case(f"failed_{required}", incomplete, "failure")
+            assert result.returncode == 0, result.stderr
+            assert (artifacts / "reuse/pytest.log").is_file()
 
     # 7. Interleaved cluster-run monitor status lines inside the bundle do not corrupt decoding.
     _, inter_lines = _encode_tar(valid_files)
