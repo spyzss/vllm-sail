@@ -717,7 +717,6 @@ def test_debug_structure():
         "models",
         "reuse_offline",
         "reuse_module",
-        "reuse_parallel",
     }
     assert inputs["build_run_id"]["type"] == "string"
     assert inputs["build_run_id"]["required"] is True
@@ -737,7 +736,7 @@ def test_debug_structure():
     assert inputs["reuse_offline"]["type"] == "boolean"
     assert inputs["reuse_offline"]["default"] is False
     assert inputs["reuse_module"]["default"] == ""
-    assert inputs["reuse_parallel"]["default"] is False
+    assert "inputs.reuse_module" in config["run-name"]
     assert "concurrency" not in config
     jobs = config["jobs"]
     expected_jobs = {
@@ -759,10 +758,7 @@ def test_debug_structure():
         "upstream-reuse": (
             "inputs.target == 'upstream-reuse' && !inputs.reuse_offline",
             "_ppu-upstream-reuse.yaml",
-            {
-                "reuse_module": "${{ inputs.reuse_module }}",
-                "reuse_parallel": "${{ inputs.reuse_parallel }}",
-            },
+            {"reuse_module": "${{ inputs.reuse_module }}"},
         ),
     }
     assert set(jobs) == set(expected_jobs) | {
@@ -773,6 +769,10 @@ def test_debug_structure():
     assert jobs["prepare-reuse-deps"]["if"] == (
         "inputs.target == 'upstream-reuse' && inputs.reuse_offline"
     )
+    stage = jobs["prepare-reuse-deps"]["steps"]
+    assert stage[0]["with"]["sparse-checkout"] == "scripts/ci/ppu_upstream_reuse.sh"
+    assert "--stage-offline-deps" in stage[1]["run"]
+    assert "inputs.reuse_module" in jobs["offline-upstream-reuse"]["name"]
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
@@ -3778,16 +3778,13 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "build_run_id",
         "wheel_source_sha",
         "reuse_module",
-        "reuse_parallel",
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["matrix"]["part"] == (
-        "${{ fromJSON(inputs.reuse_parallel && inputs.reuse_module != '' && '[1,2,3]' || '[0]') }}"
-    )
+    assert "strategy" not in job
+    assert "format('Upstream reuse (M890, {0})', inputs.reuse_module)" in job["name"]
     assert "GIT_CONFIG_GLOBAL" not in job["steps"][0]["run"]
     assert "mktemp" in job["steps"][0]["run"]
     upstream = checkouts(job)[2]
@@ -3818,8 +3815,6 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     )
     assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
     assert runtime["env"]["PPU_CI_REUSE_MODULE"] == "${{ inputs.reuse_module }}"
-    assert runtime["env"]["PPU_CI_REUSE_PART"] == "${{ matrix.part || 1 }}"
-    assert runtime["env"]["PPU_CI_REUSE_PARTS"] == "${{ matrix.part && 3 || 1 }}"
     assert not any("TOKEN" in key or "IMAGE" in key for key in runtime["env"])
     download = next(
         s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4"
@@ -5685,7 +5680,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         if mode == "upstream-reuse":
             assert (
                 with_cfg["execution_timeout_minutes"]
-                == "${{ inputs.reuse_module != '' && 110 || 70 }}"
+                == "${{ inputs.reuse_module != '' && 150 || 70 }}"
             )
         else:
             assert int(with_cfg["execution_timeout_minutes"]) > 0

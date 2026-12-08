@@ -23,15 +23,24 @@ def load_modules(directory: Path, requested: str) -> dict[str, list[str]]:
     if directory.resolve() != directory.absolute() or not directory.is_dir():
         raise ValueError(f"Expected a regular module directory: {directory}")
     modules = {}
-    for file in sorted(directory.glob("*.txt")):
+    for file in sorted(directory.glob("*.json")):
         name = file.stem
         if requested and name != requested:
             continue
         if not MODULE.fullmatch(name) or file.is_symlink() or not file.is_file():
             raise ValueError(f"Invalid module list: {file}")
-        paths = [line for line in file.read_text(encoding="utf-8").splitlines() if line]
-        if not paths or len(paths) != len(set(paths)):
-            raise ValueError(f"Empty or duplicate test paths in {file}")
+        try:
+            paths = json.loads(file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid module JSON in {file}: {error}") from error
+        if (
+            not isinstance(paths, list)
+            or not paths
+            or not all(isinstance(path, str) for path in paths)
+        ):
+            raise ValueError(f"Expected a non-empty JSON array of test paths in {file}")
+        if len(paths) != len(set(paths)):
+            raise ValueError(f"Duplicate test paths in {file}")
         for name_in_list in paths:
             path = PurePosixPath(name_in_list)
             if (
@@ -40,6 +49,7 @@ def load_modules(directory: Path, requested: str) -> dict[str, list[str]]:
                 or ".." in path.parts
                 or not (path.match("test_*.py") or path.match("*_test.py"))
                 or ":" in name_in_list
+                or not name_in_list.isprintable()
             ):
                 raise ValueError(
                     f"Expected an upstream pytest file in {file}: {name_in_list}"
@@ -177,28 +187,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modules-dir", type=Path, required=True)
     parser.add_argument("--module", default="")
-    parser.add_argument("--part", type=int, default=1)
-    parser.add_argument("--parts", type=int, default=1)
     parser.add_argument("--results-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
         modules = load_modules(args.modules_dir, args.module)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if not 1 <= args.part <= args.parts or (args.parts > 1 and not args.module):
-        parser.error("Partitioning requires a selected module and a valid part number")
-    if args.parts > 1:
-        modules[args.module] = modules[args.module][args.part - 1 :: args.parts]
-
     files = list(dict.fromkeys(path for paths in modules.values() for path in paths))
     results = {
         file: {"status": "pending" if Path(file).is_file() else "missing", "passed": 0}
         for file in files
     }
-    runnable = [
-        path for path, result in results.items() if result["status"] == "pending"
-    ]
-    batches = [[path] for path in runnable] if args.module else [runnable]
     reports = ElementTree.Element("testsuites")
     args.results_dir.mkdir(parents=True, exist_ok=True)
 
@@ -214,20 +213,28 @@ def main() -> int:
     save_results()
     failed = False
     with tempfile.TemporaryDirectory(prefix="reuse-pytest-") as temp:
-        for batch in filter(None, batches):
-            batch_results = run_files(
-                batch, Path(temp), reports, isolate=bool(args.module)
+        for module, paths in modules.items():
+            print(f"=== Upstream reuse module {module} ({len(paths)} files) ===")
+            runnable = [path for path in paths if results[path]["status"] == "pending"]
+            batches = [[path] for path in runnable] if args.module else [runnable]
+            for batch in filter(None, batches):
+                batch_results = run_files(
+                    batch, Path(temp), reports, isolate=bool(args.module)
+                )
+                failed |= any(
+                    result["exit_code"] not in (0, 5)
+                    for result in batch_results.values()
+                )
+                results.update(batch_results)
+                save_results()
+            counts = Counter(results[path]["status"] for path in paths)
+            summary = ", ".join(
+                f"{count} {status}" for status, count in sorted(counts.items())
             )
-            failed |= any(
-                result["exit_code"] not in (0, 5) for result in batch_results.values()
-            )
-            results.update(batch_results)
-            save_results()
-
-    for module, paths in modules.items():
-        if not any(results[path]["passed"] for path in paths):
-            print(f"Upstream reuse module {module} did not pass any tests")
-            return 1
+            print(f"Upstream reuse module {module}: {summary}")
+            if not any(results[path]["passed"] for path in paths):
+                print(f"Upstream reuse module {module} did not pass any tests")
+                failed = True
     if failed or any(
         result["status"] not in {"passed", "skipped"} for result in results.values()
     ):

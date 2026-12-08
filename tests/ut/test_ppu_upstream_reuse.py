@@ -17,9 +17,9 @@ def write_file(root, path, contents):
     target.write_text(contents, encoding="utf-8")
 
 
-def run_reuse(root, modules, selected="", part=1, parts=1):
+def run_reuse(root, modules, selected=""):
     for name, files in modules.items():
-        write_file(root, f"modules/{name}.txt", "\n".join(files) + "\n")
+        write_file(root, f"modules/{name}.json", json.dumps(files))
     return subprocess.run(
         [
             sys.executable,
@@ -28,10 +28,6 @@ def run_reuse(root, modules, selected="", part=1, parts=1):
             "modules",
             "--module",
             selected,
-            "--part",
-            str(part),
-            "--parts",
-            str(parts),
             "--results-dir",
             "results",
         ],
@@ -47,15 +43,30 @@ def read_results(root):
     return json.loads((root / "results/report.json").read_text())["results"]
 
 
-def test_diagnostic_partition_allocates_whole_files(tmp_path):
-    paths = [f"tests/test_kv_{index}.py" for index in range(5)]
-    for path in paths:
+def test_logs_batches_by_module_and_reuses_shared_file_results(tmp_path):
+    kv = "tests/test_kv.py"
+    shared = "tests/test_cache_shared.py"
+    prefix = "tests/test_prefix.py"
+    for path in (kv, shared, prefix):
         write_file(tmp_path, path, "def test_ok():\n    pass\n")
     result = run_reuse(
-        tmp_path, {"kv_cache": paths}, selected="kv_cache", part=2, parts=3
+        tmp_path, {"kv_cache": [kv, shared], "prefix_cache": [prefix, shared]}
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert list(read_results(tmp_path)) == paths[1::3]
+    assert list(read_results(tmp_path)) == [kv, shared, prefix]
+    lines = [
+        line
+        for line in result.stdout.splitlines()
+        if "Upstream reuse module " in line or line.startswith("Running whole")
+    ]
+    assert lines == [
+        "=== Upstream reuse module kv_cache (2 files) ===",
+        f"Running whole upstream files: {kv}, {shared}",
+        "Upstream reuse module kv_cache: 2 passed",
+        "=== Upstream reuse module prefix_cache (2 files) ===",
+        f"Running whole upstream files: {prefix}",
+        "Upstream reuse module prefix_cache: 2 passed",
+    ]
 
 
 def test_runs_entire_selected_files_and_shared_fixtures(tmp_path):
@@ -148,6 +159,7 @@ def test_does_not_pass_a_module_without_an_effective_pass(tmp_path, contents):
     result = run_reuse(tmp_path, module_lists)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "module kv_cache did not pass any tests" in result.stdout
+    assert "Upstream reuse module prefix_cache: 1 passed" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -157,9 +169,27 @@ def test_does_not_pass_a_module_without_an_effective_pass(tmp_path, contents):
         "tests/../test_kv.py",
         "tests/test_kv.py::test_skip_a_variant",
         "tests/helper.py",
+        "tests/test_kv\n.py",
     ],
 )
 def test_module_paths_must_be_relative_whole_test_files(tmp_path, path):
     result = run_reuse(tmp_path, {"kv_cache": [path]})
     assert result.returncode == 2
     assert "Expected an upstream pytest file" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [None, {}, "tests/test_kv.py", [], [3], [{"path": "tests/test_kv.py"}]],
+)
+def test_module_requires_a_nonempty_json_array_of_paths(tmp_path, manifest):
+    result = run_reuse(tmp_path, {"kv_cache": manifest})
+    assert result.returncode == 2
+    assert "Expected a non-empty JSON array of test paths" in result.stderr
+
+
+def test_invalid_json_identifies_the_module_list(tmp_path):
+    write_file(tmp_path, "modules/kv_cache.json", '["tests/test_kv.py",]')
+    result = run_reuse(tmp_path, {})
+    assert result.returncode == 2
+    assert "Invalid module JSON in modules/kv_cache.json" in result.stderr

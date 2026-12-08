@@ -153,11 +153,11 @@ were produced, even when a failed recipe did not write a result summary.
 ### Upstream test reuse
 
 Upstream reuse runs the configured modules on one M890 card. Each
-[module list](../../tests/upstream_reuse/modules) contains one upstream-relative
-pytest file path per line. Pytest runs every test and parameter variant in each
-listed file from the checkout matching the validated vLLM wheel. The runtime
-checks the SAIL wheel identity, installed-package imports and the image's SDK
-and Torch stack.
+[module list](../../tests/upstream_reuse/modules) is a JSON array of
+upstream-relative pytest file paths. Pytest runs every test and parameter
+variant in each listed file from the checkout matching the validated vLLM
+wheel. The runtime checks the SAIL wheel identity, installed-package imports
+and the image's SDK and Torch stack.
 
 Local KV Cache covers allocation, planning, block management, layouts,
 sharing, data types and cache kernels. Prefix Cache is tracked as its own
@@ -167,14 +167,14 @@ zero actual passes fail the PR gate. The job retains per-file results,
 pytest logs, JUnit XML and runtime identity.
 
 PR CI uses a connected K8s Pod with read-only Hugging Face model and checkpoint
-caches. In **PPU debug**, select `upstream-reuse` and supply the wheel build run
-ID and SAIL SHA from the wheel manifest. Set `reuse_module` to a module name
-such as `kv_cache` to run its files in separate pytest processes. This keeps
-diagnostics available for the remaining files after a test crashes or
-times out. Enable `reuse_parallel` to split a large connected diagnostic run
-across three single-card jobs. Enable `reuse_offline` to run in a Docker
-container with networking disabled and the pytest dependency staged before
-container startup.
+caches. The runner executes the modules in sequence and prints a heading and
+result counts for each module. In **PPU debug**, select `upstream-reuse` and
+supply the wheel build run ID and SAIL SHA from the wheel manifest. Set
+`reuse_module` to a module name such as `kv_cache` to display the module in the
+job name and run its files in separate pytest processes. This keeps diagnostics
+available for the remaining files after a test crashes or times out. Enable
+`reuse_offline` to run in a Docker container with networking disabled and the
+pytest dependency staged before container startup.
 
 The authorized `/ci run` uses the default-branch workflow. Use `ci-preview`
 to validate workflow changes before merge. Release branches cut before the

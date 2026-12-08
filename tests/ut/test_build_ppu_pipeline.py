@@ -1425,6 +1425,7 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
             "REUSE_RESULTS_DIR": str(tmp_path),
             "UT_RESULTS_DIR": str(tmp_path),
             "PIP_CONSTRAINT": str(tmp_path / "image-constraints.txt"),
+            "pytest_asyncio": "pytest-asyncio==1.4.0",
             "CALLS": str(calls),
             "PREINSTALLED": str(int(preinstalled)),
             "BASH_ENV": "/dev/null",

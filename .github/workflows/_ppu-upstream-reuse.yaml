@@ -21,10 +21,6 @@ on:
         description: Whole-file module to diagnose (blank runs all module lists)
         type: string
         default: ""
-      reuse_parallel:
-        description: Split a selected module across three diagnostic jobs
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -33,13 +29,9 @@ cache-mode: none
 
 jobs:
   upstream-reuse:
-    name: ${{ matrix.part && format('Upstream reuse (M890, part {0})', matrix.part) || 'Upstream reuse (M890 single card)' }}
+    name: ${{ inputs.reuse_module != '' && format('Upstream reuse (M890, {0})', inputs.reuse_module) || 'Upstream reuse (M890 single card)' }}
     runs-on: sail-cluster
-    timeout-minutes: ${{ inputs.reuse_module != '' && 170 || 120 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ${{ fromJSON(inputs.reuse_parallel && inputs.reuse_module != '' && '[1,2,3]' || '[0]') }}
+    timeout-minutes: ${{ inputs.reuse_module != '' && 210 || 120 }}
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:
@@ -48,8 +40,6 @@ jobs:
     steps:
       - name: Prepare private runtime directories and masked K8s log_dir
         id: runtime
-        env:
-          PART_SUFFIX: ${{ matrix.part && format('-part-{0}', matrix.part) || '' }}
         run: |
           if command -v python3 >/dev/null 2>&1; then
             log_dir="$(python3 -c 'import os, tempfile; p = os.path.realpath(tempfile.mkdtemp(prefix="ppu-k8s-log-")); os.chmod(p, 0o700); print(p)')"
@@ -66,13 +56,13 @@ jobs:
           echo "::add-mask::${art_nonce}"
 
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-reuse-artifacts.XXXXXX")"
-          source_rel=".ppu-reuse-source${PART_SUFFIX}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          source_rel=".ppu-reuse-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
-          trusted_rel=".ppu-reuse-trusted${PART_SUFFIX}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trusted_rel=".ppu-reuse-trusted-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
-          wheels_rel=".ppu-reuse-wheels${PART_SUFFIX}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          wheels_rel=".ppu-reuse-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           wheels="${GITHUB_WORKSPACE}/${wheels_rel}"
-          upstream_rel=".ppu-reuse-upstream${PART_SUFFIX}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          upstream_rel=".ppu-reuse-upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           upstream="${GITHUB_WORKSPACE}/${upstream_rel}"
           mkdir -p "${wheels}"
           {
@@ -252,8 +242,6 @@ jobs:
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
           PPU_CI_REUSE_MODULE: ${{ inputs.reuse_module }}
-          PPU_CI_REUSE_PART: ${{ matrix.part || 1 }}
-          PPU_CI_REUSE_PARTS: ${{ matrix.part && 3 || 1 }}
         with:
           namespace: ppu-sched
           nnodes: 0
@@ -261,7 +249,7 @@ jobs:
           node_selector: board-type=ZW-M890P
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 45
-          execution_timeout_minutes: ${{ inputs.reuse_module != '' && 110 || 70 }}
+          execution_timeout_minutes: ${{ inputs.reuse_module != '' && 150 || 70 }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
@@ -557,7 +545,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.part && format('-part-{0}', matrix.part) || '' }}
+          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ steps.runtime.outputs.artifacts }}/**
             ${{ steps.runtime.outputs.wheels }}/wheel-manifest.json

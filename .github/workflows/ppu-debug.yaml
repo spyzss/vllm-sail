@@ -1,5 +1,8 @@
 name: PPU debug
-run-name: "PPU debug: ${{ inputs.target }} on build ${{ inputs.build_run_id }}"
+run-name: >-
+  PPU debug: ${{ inputs.target == 'upstream-reuse' &&
+  format('upstream-reuse ({0})', inputs.reuse_module || 'all modules') ||
+  inputs.target }} on build ${{ inputs.build_run_id }}
 
 on:
   workflow_dispatch:
@@ -31,10 +34,6 @@ on:
         description: Upstream reuse module name from tests/upstream_reuse/modules
         type: string
         default: ""
-      reuse_parallel:
-        description: Run a selected connected reuse module across three single-card jobs
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -88,7 +87,6 @@ jobs:
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
       reuse_module: ${{ inputs.reuse_module }}
-      reuse_parallel: ${{ inputs.reuse_parallel }}
 
   prepare-reuse-deps:
     name: Stage offline reuse dependencies
@@ -98,12 +96,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: tests/upstream_reuse/debug-requirements.txt
+          sparse-checkout: scripts/ci/ppu_upstream_reuse.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - run: |
-          python3 -m pip download --no-deps --only-binary=:all: --require-hashes \
-            -r tests/upstream_reuse/debug-requirements.txt -d "${RUNNER_TEMP}/reuse-deps"
+      - run: bash scripts/ci/ppu_upstream_reuse.sh --stage-offline-deps "${RUNNER_TEMP}/reuse-deps"
       - uses: actions/upload-artifact@v4
         with:
           name: reuse-debug-deps
@@ -113,10 +109,10 @@ jobs:
           retention-days: 14
 
   offline-upstream-reuse:
-    name: Offline upstream reuse (M890 single card)
+    name: ${{ inputs.reuse_module != '' && format('Offline upstream reuse (M890, {0})', inputs.reuse_module) || 'Offline upstream reuse (M890 single card)' }}
     needs: prepare-reuse-deps
     runs-on: 8-ppu-m890p
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.reuse_module != '' && 165 || 120 }}
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     steps:

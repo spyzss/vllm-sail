@@ -1883,7 +1883,7 @@ def test_reuse_acceptance_inputs_are_in_the_ci_equivalence_inventory(path):
 
 @pytest.mark.parametrize(
     "path",
-    ["tests/upstream_reuse/modules/kv_cache.txt", "tests/support/new_helper.py"],
+    ["tests/upstream_reuse/modules/kv_cache.json", "tests/support/new_helper.py"],
 )
 @pytest.mark.parametrize("deleted", [False, True])
 def test_new_or_deleted_reuse_inputs_block_old_successful_ci(
@@ -3269,7 +3269,7 @@ def test_validate_rejects_control_char_repo_path(github_output):
 
 
 @pytest.mark.parametrize(
-    "path", ["tests/ppu/README.md", "tests/upstream_reuse/modules/kv_cache.txt"]
+    "path", ["tests/ppu/README.md", "tests/upstream_reuse/modules/kv_cache.json"]
 )
 def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     path, github_output
@@ -3315,15 +3315,15 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
 
 REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
 REUSE_RUNNER = "scripts/ci/ppu_upstream_reuse.py"
-REUSE_LIST = "tests/upstream_reuse/modules/kv_cache.txt"
+REUSE_LIST = "tests/upstream_reuse/modules/kv_cache.json"
 
 
 @pytest.mark.parametrize(
     "extra_path,expected",
     [
         (None, "true"),
-        ("tests/upstream_reuse/modules/prefix_cache.txt", "true"),
-        ("tests/upstream_reuse/debug-requirements.txt", "false"),
+        ("tests/upstream_reuse/modules/prefix_cache.json", "true"),
+        ("tests/upstream_reuse/modules/legacy.txt", "false"),
         (REUSE_RUNNER, "false"),
         ("tests/conftest.py", "false"),
         ("vllm_sail/platform.py", "false"),

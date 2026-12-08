@@ -19,7 +19,7 @@ MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
-REUSE_LIST = re.compile(r"tests/upstream_reuse/modules/[a-z][a-z0-9_]*\.txt")
+REUSE_LIST = re.compile(r"tests/upstream_reuse/modules/[a-z][a-z0-9_]*\.json")
 REUSE_RUNNERS = "scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_upstream_reuse.py"
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
