@@ -1,68 +1,15 @@
 name: PPU debug
-run-name: "PPU debug: ${{ inputs.target }} on build ${{ inputs.build_run_id }}"
-
-on:
-  workflow_dispatch:
-    inputs:
-      build_run_id:
-        description: Run ID whose ppu-wheels-<run_id> artifact holds the wheels under test
-        required: true
-        type: string
-      wheel_source_sha:
-        description: Exact SAIL commit recorded in the selected wheel manifest
-        required: true
-        type: string
-      target:
-        description: Stages to rerun against the existing build
-        required: true
-        type: choice
-        options: [both, pin-ut, model-tests, kernel-perf]
-        default: both
-      models:
-        description: Comma-separated smoke model catalog keys
-        required: false
-        default: qwen3.8-27b-m890p
-        type: string
-
+run-name: "Build pinned test wheels for #578"
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
 cache-mode: none
-
 jobs:
-  pin-unit-tests:
-    name: PPU pin UT
-    if: inputs.target == 'both' || inputs.target == 'pin-ut'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-pin-ut.yaml
+  build:
+    name: Build PPU wheels for upstream reuse
+    uses: ./.github/workflows/_ppu-build.yaml
     with:
-      pr_mode: false
-      build_run_id: ${{ inputs.build_run_id }}
-      wheel_source_sha: ${{ inputs.wheel_source_sha }}
-
-  model-tests:
-    name: PPU model tests
-    if: inputs.target == 'both' || inputs.target == 'model-tests'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-model-tests.yaml
-    with:
-      pr_mode: false
-      build_run_id: ${{ inputs.build_run_id }}
-      wheel_source_sha: ${{ inputs.wheel_source_sha }}
-      models: ${{ inputs.models }}
-
-  kernel-perf:
-    name: PPU kernel perf
-    if: inputs.target == 'both' || inputs.target == 'kernel-perf'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-kernel-perf.yaml
-    with:
-      pr_mode: false
-      build_run_id: ${{ inputs.build_run_id }}
-      wheel_source_sha: ${{ inputs.wheel_source_sha }}
+      pr_head_sha: d085bc72374d4632a8e3b8b44532ee387cbbec16
+      resolve_native_donors: true
+      diagnostics_mode: public
