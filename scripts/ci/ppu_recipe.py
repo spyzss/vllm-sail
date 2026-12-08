@@ -189,6 +189,7 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "pd_decode",
         "pd_prefill",
         "prefill",
+        "prefill_light_perf",
         "prefill_long",
         "tp8",
     }
@@ -196,6 +197,19 @@ ALLOWED_PRESET_SLOTS = frozenset(
 LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
 _PRESET_SETTINGS = frozenset(
     {"topology", "tp", "select", "args", "env", "remove_args", "json_args"}
+)
+_FORWARD_BENCH_PREFIX = ["vllm", "bench", "forward"]
+_FORWARD_BENCH_FLAGS = frozenset(
+    {
+        "--case",
+        "--seed",
+        "--kv-len-jitter",
+        "--routing",
+        "--exclude-sampler",
+        "--iters",
+        "--samples",
+        "--output-json",
+    }
 )
 ASSET_PLACEHOLDERS = frozenset({"draft_model"})
 DRAFT_MODEL_PLACEHOLDER = "{draft_model}"
@@ -3700,6 +3714,8 @@ def _resolve_recipe_from_doc(
                 if eff_preset is None and st.get("preset"):
                     eff_preset = st["preset"]
                     break
+        elif tier == "light_perf" and eff_preset is None:
+            eff_preset = tier_cfg["preset"]
 
     variants_blk = recipe.get("variants", {})
     if eff_variant not in variants_blk:
@@ -3753,7 +3769,14 @@ def _resolve_recipe_from_doc(
         explicit_hardware=var_blk.get("hardware"),
     )
 
-    if tier == "light_perf":
+    forward_command = preset_blk.get("command")
+    if tier == "light_perf" and forward_command is None:
+        raise ValidationError(
+            "The light_perf policy requires a vllm bench forward preset"
+        )
+    if forward_command is not None:
+        if tier not in {None, "light_perf"}:
+            raise ValidationError(f"Tier {tier!r} requires a vllm serve preset")
         eff_cache = "disabled"
         eff_dummy = True
         eff_layers = None
@@ -3849,6 +3872,8 @@ def _resolve_recipe_from_doc(
     asset_name = eff_assets["model"]
     hf_model_id = eff_identity["hf_model_id"]
     resolved_model = assets_map.get(asset_name, hf_model_id)
+    if forward_command is not None and model_dir is not None:
+        resolved_model = str(model_dir)
     resolved_draft_model = None
     draft_hf_model_id = None
     speculative = _flag_value(ordered, "--speculative-config")
@@ -3899,18 +3924,27 @@ def _resolve_recipe_from_doc(
             ordered, "--speculative-config", {"model": resolved_draft_model}
         )
     flags_only = _render_entries(ordered)
-    argv = [
-        "vllm",
-        "serve",
-        resolved_model,
-        "--served-model-name",
-        effective_served_name,
-        "--host",
-        host,
-        "--port",
-        str(port),
-        *flags_only,
-    ]
+    if forward_command is None:
+        argv = [
+            "vllm",
+            "serve",
+            resolved_model,
+            "--served-model-name",
+            effective_served_name,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            *flags_only,
+        ]
+    else:
+        argv = [
+            *forward_command[:3],
+            "--model",
+            resolved_model,
+            *flags_only,
+            *forward_command[3:],
+        ]
 
     resolved_ctx = f"{recipe_label}:{eff_variant}:{eff_preset or 'baseline'}"
     _validate_topology_flag_and_placeholder_wiring(
@@ -3939,10 +3973,20 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
-    if tier == "light_perf" and (
-        dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
-    ):
-        raise ValidationError("The light_perf prefill policy requires a TP recipe")
+    if forward_command is not None:
+        if (
+            eff_topology["kind"] != "single_node"
+            or dp_val != 1
+            or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
+        ):
+            raise ValidationError(
+                "The light_perf prefill policy requires a TP recipe on one node"
+            )
+        for flag in ("--max-model-len", "--max-num-batched-tokens", "--max-num-seqs"):
+            if not re.fullmatch(r"[1-9][0-9]*", _flag_value(ordered, flag) or ""):
+                raise ValidationError(
+                    f"{resolved_ctx}: light_perf requires a positive {flag}"
+                )
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -3962,6 +4006,8 @@ def _resolve_recipe_from_doc(
         "flags": _canonical_flags(digest_flags),
         "server_env": dict(sorted(server_env.items())),
     }
+    if forward_command is not None:
+        digest_payload["command"] = forward_command
     config_digest = hashlib.sha256(
         json.dumps(digest_payload, separators=(",", ":"), sort_keys=True).encode(
             "utf-8"
@@ -4469,6 +4515,33 @@ def _validate_preset_settings(
     )
 
 
+def _validate_forward_command(raw: Any, *, context: str) -> None:
+    command = _check_str_list(raw, context=context)
+    if command[:3] != _FORWARD_BENCH_PREFIX:
+        raise ValidationError(f"{context} must start with 'vllm bench forward'")
+    case_names: set[str] = set()
+    entries = _parse_flag_entries(command[3:])
+    # The retention job collects this file relative to the benchmark working directory.
+    if _flag_value(entries, "--output-json") != "prefill.json":
+        raise ValidationError(f"{context}: expected --output-json prefill.json")
+    for flag, value, _ in entries:
+        if flag not in _FORWARD_BENCH_FLAGS:
+            raise ValidationError(
+                f"{context}: unexpected forward benchmark flag {flag!r}"
+            )
+        if flag == "--case":
+            name, _, shape = (value or "").partition("=")
+            if (
+                not re.fullmatch(r"[a-z0-9_]{1,64}", name)
+                or not shape
+                or name in case_names
+            ):
+                raise ValidationError(f"{context}: expected unique NAME=SHAPE cases")
+            case_names.add(name)
+    if not case_names:
+        raise ValidationError(f"{context}: at least one --case is required")
+
+
 def _validate_draft_asset(
     assets: Mapping[str, str], repo_id: Any, *, context: str
 ) -> None:
@@ -4829,12 +4902,20 @@ def validate_serving_recipe_structure(
     for pname, pcfg in presets_blk.items():
         if pname not in ALLOWED_PRESET_SLOTS:
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
+        preset_context = f"{context}.presets.{pname}"
+        command_fields = {"command"} if pname == "prefill_light_perf" else set()
         _check_keys(
             pcfg,
             allowed=_PRESET_SETTINGS
-            | {"hardware", "variants", "hardware_overrides", "variant_overrides"},
-            context=f"{context}.presets.{pname}",
+            | {"hardware", "variants", "hardware_overrides", "variant_overrides"}
+            | command_fields,
+            required=command_fields,
+            context=preset_context,
         )
+        if command_fields:
+            _validate_forward_command(
+                pcfg["command"], context=f"{preset_context}.command"
+            )
         if "hardware" in pcfg and pcfg["hardware"] not in SUPPORTED_HARDWARE:
             raise ValidationError(
                 f"{context}.presets.{pname}.hardware invalid: {pcfg['hardware']!r}"
@@ -4860,7 +4941,6 @@ def validate_serving_recipe_structure(
                         f"{context}.presets.{pname}: variant {vname!r} compatible hardware "
                         f"{sorted(variant_compat_hw_map[vname])} conflicts with preset hardware {pcfg['hardware']!r}"
                     )
-        preset_context = f"{context}.presets.{pname}"
         _validate_preset_settings(
             pcfg,
             preset=pname,
@@ -5026,41 +5106,6 @@ def _validate_stage_cache_rules(
                 )
 
 
-def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
-    fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
-    _check_keys(
-        groups,
-        allowed={"prefill"},
-        required={"prefill"},
-        context=context,
-    )
-    names = set()
-    for group, raw in groups.items():
-        label = f"{context}.groups.{group}"
-        config = _check_keys(
-            raw,
-            allowed=fields,
-            required=fields,
-            context=label,
-        )
-        for key in config.keys() - {"cases"}:
-            if type(config[key]) is not int or config[key] < 1:
-                raise ValidationError(f"{label}.{key} must be a positive integer")
-        cases = _check_str_list(config["cases"], context=f"{label}.cases")
-        if not cases:
-            raise ValidationError(f"{label}.cases must not be empty")
-        for case in cases:
-            name, sep, shape = case.partition("=")
-            if (
-                not re.fullmatch(r"[a-z0-9_]{1,64}", name)
-                or not sep
-                or not shape
-                or name in names
-            ):
-                raise ValidationError(f"{label}: expected unique NAME=SHAPE cases")
-            names.add(name)
-
-
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -5160,20 +5205,22 @@ def validate_policy_structure(
             light_perf_context = f"{context}.tiers.light_perf"
             light_perf = _check_keys(
                 tiers["light_perf"],
-                allowed={"groups"},
-                required={"groups"},
+                allowed={"preset"},
+                required={"preset"},
                 context=light_perf_context,
             )
             if recipe_path is None:
                 raise ValidationError(f"{light_perf_context} requires a recipe")
-            _validate_light_perf_groups(
-                light_perf["groups"], context=light_perf_context
-            )
+            if not isinstance(light_perf["preset"], str) or not light_perf["preset"]:
+                raise ValidationError(
+                    f"{light_perf_context}.preset must be a preset name"
+                )
             resolve_recipe(
                 recipe_path,
                 tier="light_perf",
                 variant=policy_variant,
                 hardware=policy["hardware"],
+                preset=light_perf["preset"],
             )
         if "fast_sanity" in tiers:
             fs = _check_keys(
@@ -6099,6 +6146,15 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             ]
         )
 
+    perf_rows = [
+        [
+            _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
+            _md_link(resolved["preset"], entry["recipe_path"], base_dir=doc_dir),
+            _format_topology_summary(resolved),
+            _md_code(shlex.join(resolved["argv"])),
+        ]
+        for entry, resolved in select._recipe_entries("", "light_perf", hardware=None)
+    ]
     catalog_rows: list[list[str]] = []
     catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}
     recipes_root = REPO_ROOT / "tests" / "ppu" / "recipes"
@@ -6116,6 +6172,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             rec_rel = rec_path.relative_to(REPO_ROOT).as_posix()
             for item in iter_recipe_catalog_entries(rec_path, rec_doc):
                 resolved = item["resolved"]
+                if resolved["argv"][:2] != ["vllm", "serve"]:
+                    continue
                 preset_name = item["preset"]
                 gate_key = (
                     rec_rel,
@@ -6223,6 +6281,15 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
     else:
         lines.append("_None._")
+
+    if perf_rows:
+        lines.extend(["", "## Nightly CI — Lightweight performance (`light_perf`)", ""])
+        lines.extend(
+            _render_md_table(
+                ["Policy", "Preset", "Hardware / Cards / Topology", "Command"],
+                perf_rows,
+            )
+        )
 
     lines.extend(
         [
@@ -6387,7 +6454,17 @@ def _collect_resolved_diff_entries(
                         continue
                     tiers_blk = pol_doc.get("tiers") or {}
                     for tier_name in sorted(tiers_blk):
-                        if tier_name not in {"fast_sanity", "model_sanity"}:
+                        if tier_name not in {
+                            "fast_sanity",
+                            "model_sanity",
+                            "light_perf",
+                        }:
+                            continue
+                        # Older Light Perf policies constructed argv outside the resolver.
+                        if (
+                            tier_name == "light_perf"
+                            and "preset" not in tiers_blk[tier_name]
+                        ):
                             continue
                         resolved = _resolve_recipe_from_doc(
                             rec_doc,

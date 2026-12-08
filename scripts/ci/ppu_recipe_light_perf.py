@@ -16,10 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests/e2e/perf"))
-ITERS = 20
-SAMPLES = 5
 BENCHMARK_TIMEOUT_S = 45 * 60
-VLLM_CLI_MODULE = "vllm.entrypoints.cli.main"
 REGRESSION_LIMIT = Decimal("1.05")
 MAX_CV = 0.15
 CASE_NAME = re.compile(r"[a-z0-9_]{1,64}")
@@ -50,71 +47,7 @@ def snapshot_provenance(checkpoint):
     return provenance
 
 
-def commands(
-    resolved, groups, checkpoint, results_dir, *, routing="zipf", exclude_sampler=True
-):
-    from ppu_recipe import _parse_flag_entries, _render_entries
-
-    sampler_options = ["--exclude-sampler"] if exclude_sampler else []
-    ignored = {"--enable-auto-tool-choice", "--tool-call-parser", "--reasoning-parser"}
-    result = {}
-    for name, group in groups.items():
-        limits = {
-            "--" + key.replace("_", "-"): str(value)
-            for key, value in group.items()
-            if key != "cases"
-        }
-        flags = _render_entries(
-            [
-                entry
-                for entry in _parse_flag_entries(resolved["flags"])
-                if entry[0] not in ignored and entry[0] not in limits
-            ]
-        )
-        result[name] = [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            # c10d also advertises a bootstrap address to the local ranks.
-            "--local-addr=127.0.0.1",
-            # Give the elastic agent time to terminate its worker groups.
-            "--shutdown-timeout=20",
-            f"--nproc-per-node={resolved['ppu_count']}",
-            "-m",
-            VLLM_CLI_MODULE,
-            "bench",
-            "forward",
-            "--model",
-            str(checkpoint),
-            *flags,
-            *(f"{key}={value}" for key, value in limits.items()),
-            "--seed",
-            "0",
-            "--kv-len-jitter",
-            "0",
-            "--routing",
-            routing,
-            *sampler_options,
-            "--iters",
-            str(ITERS),
-            "--samples",
-            str(SAMPLES),
-        ]
-        for case in group["cases"]:
-            result[name].extend(("--case", case))
-        result[name].extend(("--output-json", str(results_dir / f"{name}.json")))
-    return result
-
-
-def benchmark_args(argv, model_id):
-    args = argv[argv.index(VLLM_CLI_MODULE) + 1 : -2]
-    args[args.index("--model") + 1] = model_id
-    # Earlier vLLM builds excluded sampling by default when recording the baseline.
-    return [arg for arg in args if arg != "--exclude-sampler"]
-
-
-def run_benchmark(argv, env, log):
+def run_benchmark(argv, env, log, *, cwd=None):
     from ppu_recipe_runner import _stop_server as stop_process_group
 
     from scripts.eval.ppu_model_sanity import defer_termination_signals
@@ -130,6 +63,7 @@ def run_benchmark(argv, env, log):
                 process = subprocess.Popen(
                     argv,
                     env=env,
+                    cwd=cwd,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
@@ -151,7 +85,7 @@ def positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def read_measurements(path, expected, rank_count, *, routing="zipf"):
+def read_measurements(path, expected, rank_count, *, routing, sample_count):
     from _baseline_store import compute_cv
 
     data = json.loads(path.read_text())
@@ -173,8 +107,8 @@ def read_measurements(path, expected, rank_count, *, routing="zipf"):
                 or rank["routing"] != routing
                 or latency["timer"] != "graph_events_rank_max"
                 or latency["median"] != median
-                or latency["count"] != ITERS * SAMPLES
-                or len(latency["samples_us"]) != ITERS * SAMPLES
+                or latency["count"] != sample_count
+                or len(latency["samples_us"]) != sample_count
                 or not all(positive(sample) for sample in latency["samples_us"])
             ):
                 raise ValueError("Invalid benchmark rank evidence")
@@ -193,14 +127,9 @@ def assess(current, baseline):
         raise ValueError("Baseline must contain exactly the measured cases")
     rows = []
     for name, metric in current_metrics.items():
-        reference = baseline_metrics[name]
-        baseline_us, cv = reference["median_us"], reference["cv"]
+        baseline_us = baseline_metrics[name]["median_us"]
         median_us = metric["median_us"]
-        if (
-            not positive(baseline_us)
-            or type(cv) not in (int, float)
-            or not 0 <= cv <= MAX_CV
-        ):
+        if not positive(baseline_us):
             raise ValueError("Invalid light perf baseline metric")
         if Decimal(str(median_us)) > Decimal(str(baseline_us)) * REGRESSION_LIMIT:
             status = "FAIL"
@@ -231,18 +160,17 @@ def assess(current, baseline):
         "cases": rows,
     }
     baseline_config = baseline.get("config")
-    if not isinstance(baseline_config, dict):
-        baseline_config = {}
-    current_config = current.get("config")
-    if not isinstance(current_config, dict):
-        current_config = {}
-    config_mismatch = [
-        field
-        for field in BASELINE_CONFIG_FIELDS
-        if baseline_config.get(field) != current_config.get(field)
-    ]
-    if config_mismatch:
-        summary["config_mismatch"] = config_mismatch
+    if isinstance(baseline_config, dict):
+        current_config = current.get("config")
+        if not isinstance(current_config, dict):
+            current_config = {}
+        config_mismatch = [
+            field
+            for field in BASELINE_CONFIG_FIELDS
+            if baseline_config.get(field) != current_config.get(field)
+        ]
+        if config_mismatch:
+            summary["config_mismatch"] = config_mismatch
     return summary
 
 
@@ -251,17 +179,16 @@ def run(args):
 
     import torch
     from huggingface_hub import snapshot_download
-    from ppu_recipe import _load_yaml, redact_and_verify_public_payload, resolve_recipe
+    from ppu_recipe import redact_and_verify_public_payload, resolve_recipe
     from vllm.benchmarks.forward.main import add_cli_args
     from vllm.benchmarks.forward.shapes import parse_case
     from vllm.platforms import current_platform
+    from vllm.plugins import load_general_plugins
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     output = args.results_dir
     output.mkdir(parents=True, exist_ok=True)
-    policy = _load_yaml(args.policy)
     resolved = resolve_recipe(args.recipe, policy_path=args.policy, tier="light_perf")
-    groups = policy["tiers"]["light_perf"]["groups"]
     count = resolved["ppu_count"]
     devices = [
         torch.cuda.get_device_name(rank) for rank in range(torch.cuda.device_count())
@@ -294,19 +221,27 @@ def run(args):
     }
     provenance = json.loads((output.parent / "provenance.json").read_text())
     stack = json.loads(args.image_stack.read_text())
+    benchmark = resolve_recipe(
+        args.recipe, policy_path=args.policy, tier="light_perf", model_dir=checkpoint
+    )
+    load_general_plugins()
     forward_parser = FlexibleArgumentParser(add_help=False)
     add_cli_args(forward_parser)
-    options = forward_parser._option_string_actions
-    # Prebuilt vLLM images can predate Zipf routing and timed sampling.
-    routing = "zipf" if "zipf" in options["--routing"].choices else "balanced"
-    cmd = commands(
-        resolved,
-        groups,
-        checkpoint,
-        output,
-        routing=routing,
-        exclude_sampler="--exclude-sampler" in options,
-    )
+    forward_args = forward_parser.parse_args(benchmark["argv"][3:])
+    result_path = output / forward_args.output_json
+    argv = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        # c10d advertises a bootstrap address to the local ranks.
+        "--local-addr=127.0.0.1",
+        # Give the elastic agent time to terminate its worker groups.
+        "--shutdown-timeout=20",
+        f"--nproc-per-node={count}",
+        "--no-python",
+        *benchmark["argv"],
+    ]
     current = {
         "schema_version": 1,
         "config": {
@@ -315,11 +250,7 @@ def run(args):
             "devices": devices,
             "sdk_sha256": stack["sdk_sha256"],
             "torch_sha256": stack["torch_sha256"],
-            "groups": groups,
-            "benchmark_args": {
-                name: benchmark_args(argv, resolved["hf_model_id"])
-                for name, argv in cmd.items()
-            },
+            "benchmark_args": {"prefill": resolved["argv"][1:]},
         },
         "provenance": {
             "commits": provenance["commits"],
@@ -335,33 +266,39 @@ def run(args):
         path = ROOT / "tests/e2e/perf/baselines/890p" / baseline_name
         baseline = json.loads(path.read_text())
 
-    write_json(output / "commands.json", {"argv": cmd, "env": resolved["server_env"]})
-    env = {**os.environ, **resolved["server_env"]}
-    for name, argv in cmd.items():
-        expected = {}
-        for raw in groups[name]["cases"]:
-            case = parse_case(raw)
-            expected[case.name] = [asdict(req) for req in case.requests]
-        try:
-            with (output / f"{name}.log").open("w") as log:
-                run_benchmark(argv, env, log)
-        except subprocess.TimeoutExpired:
-            print(
-                f"Light perf benchmark exceeded {BENCHMARK_TIMEOUT_S} seconds",
-                file=sys.stderr,
-            )
-            write_json(
-                output / "summary.json",
-                {
-                    "status": "fail",
-                    "failure_reason": "light_perf_measurement_timeout",
-                    "cases": [],
-                },
-            )
-            return 1
-        current["metrics"].update(
-            read_measurements(output / f"{name}.json", expected, count, routing=routing)
+    write_json(
+        output / "commands.json",
+        {"argv": {"prefill": argv}, "env": benchmark["server_env"]},
+    )
+    env = {**os.environ, **benchmark["server_env"]}
+    expected = {}
+    for raw in forward_args.case:
+        case = parse_case(raw)
+        expected[case.name] = [asdict(req) for req in case.requests]
+    try:
+        with (output / "prefill.log").open("w") as log:
+            run_benchmark(argv, env, log, cwd=output)
+    except subprocess.TimeoutExpired:
+        print(
+            f"Light perf benchmark exceeded {BENCHMARK_TIMEOUT_S} seconds",
+            file=sys.stderr,
         )
+        write_json(
+            output / "summary.json",
+            {
+                "status": "fail",
+                "failure_reason": "light_perf_measurement_timeout",
+                "cases": [],
+            },
+        )
+        return 1
+    current["metrics"] = read_measurements(
+        result_path,
+        expected,
+        count,
+        routing=forward_args.routing,
+        sample_count=forward_args.iters * forward_args.samples,
+    )
     redact_and_verify_public_payload(current)
     write_json(output / "measurement.json", current)
 
@@ -370,7 +307,16 @@ def run(args):
     else:
         if any(metric["cv"] > MAX_CV for metric in current["metrics"].values()):
             raise ValueError("Cannot capture unstable light perf measurements")
-        write_json(output / baseline_name, current)
+        write_json(
+            output / baseline_name,
+            {
+                "schema_version": current["schema_version"],
+                "metrics": {
+                    name: {"median_us": metric["median_us"]}
+                    for name, metric in current["metrics"].items()
+                },
+            },
+        )
         summary = {"status": "pass", "failure_reason": "not_applicable", "cases": []}
     write_json(output / "summary.json", summary)
     return 0 if summary["status"] == "pass" else 1

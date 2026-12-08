@@ -289,6 +289,12 @@ def _recipe_entries(
             # The trusted selector reads policy data from older PR checkouts.
             # Ignore retired scheduling metadata, not other unknown keys.
             pol_doc.pop("replaces_legacy_cases", None)
+            tiers = pol_doc.get("tiers")
+            if isinstance(tiers, dict) and isinstance(tiers.get("light_perf"), dict):
+                if tiers["light_perf"].keys() == {"groups"}:
+                    # Older PRs configure Light Perf in the runner. Fast Sanity
+                    # only needs the serving tiers from these checkouts.
+                    tiers.pop("light_perf")
         if isinstance(pol_doc, dict) and isinstance(pol_doc.get("recipe"), str):
             _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         ppu_recipe.validate_policy_structure(
