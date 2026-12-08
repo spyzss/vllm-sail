@@ -107,6 +107,11 @@ Use `select.features` and `args` for the engine configuration. Put the
 in `command`. Use `--output-json prefill.json` so CI can retain the rank results.
 Select the preset with `tiers.light_perf.preset` in the model policy. The baseline
 stores the median latency in microseconds for each case.
+When variants need different shapes, put the full benchmark `command` and its
+engine limits in the preset's matching `variant_overrides` entry. The selected
+command replaces the base command, including its case list. The runner checks
+the device count and board against the resolved policy before opening
+`tests/e2e/perf/baselines/<chip>/<policy-stem>-light-perf.json`.
 
 Use `multi_node` for non-PD layouts with two or more nodes, including TP × PP and
 DP without expert parallelism. Both `multi_node` and `multi_node_ep` require world

@@ -3769,7 +3769,15 @@ def _resolve_recipe_from_doc(
         explicit_hardware=var_blk.get("hardware"),
     )
 
-    forward_command = preset_blk.get("command")
+    preset_layers = (
+        preset_blk,
+        preset_blk.get("hardware_overrides", {}).get(eff_hardware, {}),
+        preset_blk.get("variant_overrides", {}).get(eff_variant, {}),
+    )
+    forward_command = next(
+        (layer["command"] for layer in reversed(preset_layers) if "command" in layer),
+        None,
+    )
     if tier == "light_perf" and forward_command is None:
         raise ValidationError(
             "The light_perf policy requires a vllm bench forward preset"
@@ -3783,12 +3791,6 @@ def _resolve_recipe_from_doc(
 
     ordered: list[tuple[str, str | None, bool]] = []
     server_env: dict[str, str] = {}
-    preset_layers = (
-        preset_blk,
-        preset_blk.get("hardware_overrides", {}).get(eff_hardware, {}),
-        preset_blk.get("variant_overrides", {}).get(eff_variant, {}),
-    )
-
     # 1. base_args / base_env
     model_blk = recipe["model"]
     ordered = _apply_flag_entries(ordered, list(model_blk.get("base_args", [])))
@@ -4462,6 +4464,8 @@ def _validate_preset_settings(
     external_env: set[str],
     context: str,
 ) -> None:
+    if "command" in settings:
+        _validate_forward_command(settings["command"], context=f"{context}.command")
     if "topology" in settings:
         pd_roles = {"pd_prefill": "prefill", "pd_decode": "decode"}
         topo = _validate_topology_block(
@@ -4912,10 +4916,6 @@ def validate_serving_recipe_structure(
             required=command_fields,
             context=preset_context,
         )
-        if command_fields:
-            _validate_forward_command(
-                pcfg["command"], context=f"{preset_context}.command"
-            )
         if "hardware" in pcfg and pcfg["hardware"] not in SUPPORTED_HARDWARE:
             raise ValidationError(
                 f"{context}.presets.{pname}.hardware invalid: {pcfg['hardware']!r}"
@@ -4963,7 +4963,9 @@ def validate_serving_recipe_structure(
             for key, override in overrides.items():
                 override_context = f"{preset_context}.{field}.{key}"
                 _check_keys(
-                    override, allowed=_PRESET_SETTINGS, context=override_context
+                    override,
+                    allowed=_PRESET_SETTINGS | command_fields,
+                    context=override_context,
                 )
                 _validate_preset_settings(
                     override,
@@ -6283,7 +6285,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         lines.append("_None._")
 
     if perf_rows:
-        lines.extend(["", "## Nightly CI — Lightweight performance (`light_perf`)", ""])
+        lines.extend(["", "## Lightweight performance presets (`light_perf`)", ""])
         lines.extend(
             _render_md_table(
                 ["Policy", "Preset", "Hardware / Cards / Topology", "Command"],

@@ -100,7 +100,7 @@ presets:
         spec_decoding: false
     args: []
   prefill_light_perf:
-    hardware: zhenwu_m890
+    variants: [default, w8a8_int8]
     select:
       features:
         tool_calling: false
@@ -137,6 +137,34 @@ presets:
       - prefill_100k=102400
       - --output-json
       - prefill.json
+    variant_overrides:
+      w8a8_int8:
+        args:
+          - --kv-cache-dtype
+          - auto
+          - --max-model-len=16384
+          - --max-num-batched-tokens=16384
+        command:
+          - vllm
+          - bench
+          - forward
+          - --seed
+          - "0"
+          - --kv-len-jitter
+          - "0"
+          - --routing
+          - zipf
+          - --exclude-sampler
+          - --iters
+          - "20"
+          - --samples
+          - "5"
+          - --case
+          - prefill_4k=4096
+          - --case
+          - prefill_16k=16384
+          - --output-json
+          - prefill.json
   decode:
     remove_args:
       - --tensor-parallel-size

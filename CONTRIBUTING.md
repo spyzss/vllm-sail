@@ -250,14 +250,33 @@ performance job fails if any case's median latency is more than 5% above its
 checked-in baseline. The scheduled lane is controlled by
 `SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`.
 
-The recipe container entrypoint can capture a replacement baseline on an
-M890 runtime. Set `TIER=light_perf` and
-`PPU_LIGHT_PERF_CAPTURE_BASELINE=true` with the verified wheels, model cache and
-recipe paths. Keep the raw results under the run directory and commit the
-generated baseline JSON under `tests/e2e/perf/baselines/890p/`.
-`PPU_LIGHT_PERF_LOCAL_CHECKPOINT` can point to the mounted checkpoint export for
-this capture. Nightly uses the recorded content hashes to report any
-differences in model or tokenizer files alongside the latency results.
+Use the recipe container entrypoint to capture a baseline with the verified
+wheels for the target ref. Select the policy for the installed board.
+
+| Board (TP8) | Policy stem | Weight precision | Prefill lengths | Baseline directory |
+| --- | --- | --- | --- | --- |
+| Zhenwu M890 | `deepseek-v4.1-flash` | MXFP4 | 4K, 16K, 64K, 100K | `890p/` |
+| Zhenwu 810E | `deepseek-v4.1-flash-810e` | W8A8 INT8 | 4K, 16K | `810e/` |
+
+For the first 810E capture, assign eight visible 810E devices to the recipe
+container and run the following with the usual wheel, provenance and results
+environment configured.
+
+```bash
+export TIER=light_perf PPU_LIGHT_PERF_CAPTURE_BASELINE=true
+export PPU_CI_RECIPE_HARDWARE=zhenwu_810e
+export RECIPE_PATH=tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml
+export POLICY_PATH=tests/ppu/policy/models/deepseek-v4.1-flash-810e.yaml
+export MODEL_ID=T-HEAD/DeepSeek-V4.1-Flash-1017-W8A8-INT8
+bash scripts/ci/ppu_e2e_recipe_sanity.sh
+```
+
+The entrypoint uses the offline Hugging Face cache or the 810E checkpoint
+catalog. For a capture from a specific mounted export, set
+`PPU_LIGHT_PERF_LOCAL_CHECKPOINT` to its absolute path. Review the raw results
+and promote `$RESULTS_DIR/results/<policy-stem>-light-perf.json` to the board's
+directory under `tests/e2e/perf/baselines/`. The 810E Nightly regression awaits
+a reviewed baseline from that hardware.
 
 ## Reporting issues
 
