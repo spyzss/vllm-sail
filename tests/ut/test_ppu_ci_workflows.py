@@ -3769,6 +3769,49 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
     assert runners == {"_ppu-upstream-reuse.yaml", "ppu-debug.yaml"}
 
 
+def test_upstream_reuse_job_log_groups_collected_file_results(tmp_path):
+    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
+    collect = next(step for step in job["steps"] if step.get("id") == "collect")
+    log = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Show upstream reuse results by module"
+    )
+    assert job["steps"].index(collect) < job["steps"].index(log)
+    assert log["if"] == "always() && steps.collect.outcome == 'success'"
+    assert (
+        log["env"]["REUSE_REPORT"]
+        == "${{ steps.runtime.outputs.artifacts }}/reuse/report.json"
+    )
+    report = tmp_path / "report.json"
+    kv, prefix = "tests/test_kv.py", "tests/test_prefix.py"
+    report.write_text(
+        json.dumps(
+            {
+                "modules": {"kv_cache": [kv], "prefix_cache": [prefix]},
+                "results": {kv: {"status": "passed"}, prefix: {"status": "failed"}},
+            }
+        )
+    )
+    result = subprocess.run(
+        ["bash", "-eu", "-c", log["run"]],
+        env={**os.environ, "REUSE_REPORT": str(report)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "::group::Upstream reuse module kv_cache (1 files)",
+        f"passed: {kv}",
+        "1 passed",
+        "::endgroup::",
+        "::group::Upstream reuse module prefix_cache (1 files)",
+        f"failed: {prefix}",
+        "1 failed",
+        "::endgroup::",
+    ]
+
+
 def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     config = workflow("_ppu-upstream-reuse.yaml")
     assert set(config[True]) == {"workflow_call"}

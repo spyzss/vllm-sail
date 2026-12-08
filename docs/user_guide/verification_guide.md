@@ -167,8 +167,8 @@ zero actual passes fail the PR gate. The job retains per-file results,
 pytest logs, JUnit XML and runtime identity.
 
 PR CI uses a connected K8s Pod with read-only Hugging Face model and checkpoint
-caches. The runner executes the modules in sequence and prints a heading and
-result counts for each module. In **PPU debug**, select `upstream-reuse` and
+caches. The runner executes the modules in sequence. The Actions log groups
+per-file results and counts by module. In **PPU debug**, select `upstream-reuse` and
 supply the wheel build run ID and SAIL SHA from the wheel manifest. Set
 `reuse_module` to a module name such as `kv_cache` to display the module in the
 job name and run its files in separate pytest processes. This keeps diagnostics

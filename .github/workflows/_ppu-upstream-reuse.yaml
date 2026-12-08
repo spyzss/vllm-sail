@@ -260,6 +260,7 @@ jobs:
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" upstream-reuse
 
       - name: Collect and validate K8s pod artifacts
+        id: collect
         if: always() && steps.runtime.outcome == 'success'
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
@@ -539,6 +540,41 @@ jobs:
                   shutil.move(str(item), str(art_path / item.name))
           finally:
               shutil.rmtree(stage_path, ignore_errors=True)
+          PY
+
+      - name: Show upstream reuse results by module
+        if: always() && steps.collect.outcome == 'success'
+        env:
+          REUSE_REPORT: ${{ steps.runtime.outputs.artifacts }}/reuse/report.json
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          from collections import Counter
+          from pathlib import Path
+
+          report = Path(os.environ["REUSE_REPORT"])
+          if not report.is_file():
+              print("Upstream reuse did not produce a module report.")
+              raise SystemExit(0)
+
+          data = json.loads(report.read_text(encoding="utf-8"))
+          statuses = {"passed", "failed", "error", "skipped", "timeout", "crash", "empty", "pending", "missing"}
+          for module, paths in data["modules"].items():
+              if not re.fullmatch(r"[a-z][a-z0-9_]*", module):
+                  raise SystemExit("Invalid module name in upstream reuse report.")
+              print(f"::group::Upstream reuse module {module} ({len(paths)} files)")
+              counts = Counter()
+              for path in paths:
+                  status = data["results"].get(path, {}).get("status", "pending")
+                  status = status if status in statuses else "unknown"
+                  counts[status] += 1
+                  # Print only simple source paths from the worker report.
+                  display_path = path if re.fullmatch(r"tests/[a-zA-Z0-9_./-]+\.py", path) else "(path omitted)"
+                  print(f"{status}: {display_path}")
+              print(", ".join(f"{count} {status}" for status, count in sorted(counts.items())))
+              print("::endgroup::")
           PY
 
       - name: Upload upstream reuse diagnostics
