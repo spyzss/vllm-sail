@@ -6,17 +6,18 @@
 # PPU-built from source (or a PPU wheel); vllm_sail/compat.py checks the
 # installed vLLM against csrc/upstream/manifest.toml's upstream_ref at runtime
 # (warn by default; fail closed with VLLM_SAIL_STRICT_COMPAT=1 in CI).
-apache-tvm-ffi==0.1.9
-fastsafetensors>=0.3.2
+# Match the TileLang FFI version shipped in the SDK 2.2.1 runtime image.
+apache-tvm-ffi==0.1.11
+fastsafetensors>=0.3.3
 tokenspeed-mla==0.1.2
-# The upstream glm5next model imports Glm5NextTextConfig, which older
-# transformers releases do not ship; the plugin loads that model at install().
-# Range matches the vLLM 0.32 pin and the validated PPU runtime (5.16.1).
-transformers>=5.16.1,<5.20.0
-# SAIL DeepGEMM wheel from the PPU package index.
-deep_gemm==1.1.0+v1.1.0.ppu2.2.0
-# SAIL DeepSelect wheel from the PPU package index.
-deep_select==1.0.0
+# Match the vLLM 0.35 upper bound. Transformers 5.18 is the first release
+# that supports the huggingface-hub>=2.0 required by vLLM 0.35.
+transformers>=5.18.0,<5.26.0
+# SAIL DeepGEMM wheel from the PPU package index (SDK 2.2.1 flavor).
+deep_gemm==1.1.0+v1.1.0.ppu2.2.1
+# SAIL DeepSelect wheel from the PPU package index; 1.0.1 adds the FP32 TopK
+# path (the 1.0.0 release wheel is BF16-only).
+deep_select==1.0.1
 
 # PPU SDK dependencies — supplied by the SDK and NOT installable from PyPI.
 # Their availability is checked at runtime: acext, flash_attn, flash_attn_3.
