@@ -34,12 +34,14 @@ from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import cdiv, round_up
 
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
+    ScaleFormat,
     downcast_to_mxfp4,
 )
 from vllm_sail.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
     activation_and_mul_masked,
     bf16_m_grouped_gemm_nt_masked,
+    dg_has_renamed_entries,
     fp4_m_grouped_gemm_nt_masked,
     fp8_fp4_m_grouped_gemm_nt_masked,
     fp8_m_grouped_gemm_nt_masked,
@@ -51,6 +53,7 @@ from vllm_sail.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
     is_deep_gemm_supported,
     is_ppu_15,
+    is_ppu_17,
     w4a16_m_grouped_gemm_nt_masked,
 )
 
@@ -156,7 +159,6 @@ def _check_masked_act_quant_inputs(
             f"shape={tuple(act_in.shape)}, "
             f"contiguous={act_in.is_contiguous()}"
         )
-
 
 
 def scales_shape_stride_dtype(
@@ -1038,6 +1040,27 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             (kInt4Static32, None),
             (kMxfp4Static, None),
         ]
+        if (weight_key, activation_key) == (
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+        ) and is_ppu_17():
+            # Same PPU 1.7 recipe boundary as the non-batched PPU experts: the
+            # masked grouped FP8 entry also requires [m, k/128] scales, so
+            # channelwise FP8 must use the portable batched Triton experts.
+            return False
+        if (
+            is_ppu_17()
+            and dg_has_renamed_entries()
+            and (weight_key, activation_key)
+            in (
+                (kInt8StaticChannelSym, kInt8DynamicTokenSym),
+                (kInt4Static32, None),
+            )
+        ):
+            # The unified DeepGEMM line keeps the INT8 and INT4-W4A16 grouped
+            # entries arch8-only (arch9 hits DG_HOST_UNREACHABLE). Fail closed
+            # on PPU 1.7 so the oracle picks a portable backend instead.
+            return False
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
@@ -1297,6 +1320,9 @@ class PPUBatchedDeepGemmExpertsW4FA16MMA(PPUBatchedDeepGemmExperts):
     def _supports_current_device() -> bool:
         # w4fa16_mma requires sm90+ on PPU; disable on sm80
         if current_platform.is_device_capability((8, 0)):
+            return False
+        if is_ppu_17() and dg_has_renamed_entries():
+            # Unified-line w4a16 entries are arch8-only; fail closed on V900.
             return False
         return is_deep_gemm_supported()
 
@@ -1577,11 +1603,14 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         # mxfp4 quantisation.  The fused Triton kernel supports SILU,
         # SWIGLUOAI_UNINTERLEAVE (with clamp/alpha/beta) and SITU; other
         # activation variants fall back to a two-step approach.
+        # The unified PPU 1.7 line consumes raw uint8 row-major E8M0 scales
+        # (decoded in the GEMM wrapper), so the uint16-pair fused Triton
+        # output is not usable there; take the two-step fallback instead.
         if activation in (
             MoEActivation.SILU,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
             MoEActivation.SITU,
-        ):
+        ) and not (is_ppu_17() and dg_has_renamed_entries()):
             a2q, a2q_scale = silu_mul_mxfp4_quant_masked(
                 workspace1,
                 expert_num_tokens,
@@ -1608,7 +1637,15 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
                 workspace1,
                 valid_token_counts=expert_num_tokens,
             )
-            a2q, a2q_scale = downcast_to_mxfp4(act_out, axis=-1)
+            a2q, a2q_scale = downcast_to_mxfp4(
+                act_out,
+                axis=-1,
+                scale_format=(
+                    ScaleFormat.UINT8_ROW_MAJOR
+                    if is_ppu_17() and dg_has_renamed_entries()
+                    else ScaleFormat.UINT16_COL_MAJOR
+                ),
+            )
 
         # for mxfp4, output hidden_size = K * 2 (unpacked)
         fp4_m_grouped_gemm_nt_masked(
