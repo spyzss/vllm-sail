@@ -28,25 +28,111 @@ def modules(monkeypatch):
     return ppu_recipe, ppu_recipe_light_perf
 
 
-def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
-    recipe, runner = modules
-    policy = recipe._load_yaml(POLICY)
-    resolved = json.loads(
-        subprocess.check_output(
-            [
-                sys.executable,
-                "-B",
-                str(CI_DIR / "ppu_recipe.py"),
-                "resolve",
-                "--recipe",
-                str(ROOT / policy["recipe"]),
-                "--policy",
-                str(POLICY),
-                "--tier",
-                "light_perf",
+def _write_policy(root, recipe_module, kind):
+    policy = recipe_module._load_yaml(POLICY)
+    policy["tiers"].pop("model_sanity")
+    recipe_path = root / policy["recipe"]
+    recipe_path.parent.mkdir(parents=True)
+    recipe_doc = recipe_module._load_yaml(ROOT / policy["recipe"])
+    cases = [
+        "prefill_4k=4096",
+        "prefill_16k=16384",
+        "prefill_64k=65536",
+        "prefill_100k=102400",
+    ]
+    limits = {
+        "max_model_len": 102528,
+        "max_num_batched_tokens": 102528,
+        "max_num_seqs": 1,
+    }
+    if kind == "groups":
+        recipe_doc["presets"].pop("prefill_light_perf", None)
+        policy["tiers"]["light_perf"] = {
+            "groups": {"prefill": {**limits, "cases": cases}}
+        }
+    else:
+        recipe_doc["presets"]["prefill_light_perf"] = {
+            "hardware": "zhenwu_m890",
+            "select": {
+                "features": {
+                    "tool_calling": False,
+                    "reasoning": False,
+                    "spec_decoding": False,
+                }
+            },
+            "args": [
+                "--tokenizer-mode",
+                "deepseek_v41",
+                *[
+                    f"--{flag.replace('_', '-')}={value}"
+                    for flag, value in limits.items()
+                ],
             ],
-            text=True,
+            "command": [
+                "vllm",
+                "bench",
+                "forward",
+                "--routing",
+                "zipf",
+                "--exclude-sampler",
+                "--iters",
+                "2",
+                "--samples",
+                "3",
+                "--output-json",
+                "prefill.json",
+                *[token for case in cases for token in ("--case", case)],
+            ],
+        }
+        policy["tiers"]["light_perf"] = {"preset": "prefill_light_perf"}
+    recipe_path.write_text(yaml.safe_dump(recipe_doc))
+    policy_path = root / POLICY.relative_to(ROOT)
+    policy_path.parent.mkdir(parents=True)
+    policy_path.write_text(yaml.safe_dump(policy))
+    return recipe_path, policy_path
+
+
+def test_trusted_fast_sanity_accepts_both_light_perf_formats(tmp_path, modules):
+    import ppu_e2e_select
+
+    recipe, _ = modules
+    legacy, candidate = tmp_path / "legacy", tmp_path / "candidate"
+    _write_policy(legacy, recipe, "groups")
+    _write_policy(candidate, recipe, "preset")
+    for models in ("", POLICY.stem):
+        legacy_matrix = ppu_e2e_select.build_recipe_matrix(
+            models, "fast_sanity", repo_root=legacy
         )
+        assert legacy_matrix["include"]
+        assert (
+            ppu_e2e_select.build_recipe_matrix(
+                models, "fast_sanity", repo_root=candidate
+            )
+            == legacy_matrix
+        )
+    light_perf = ppu_e2e_select.build_recipe_matrix(
+        POLICY.stem, "light_perf", repo_root=candidate
+    )
+    assert light_perf["include"][0]["preset"] == "prefill_light_perf"
+
+
+def test_light_perf_policy_rejects_combined_formats(tmp_path, modules):
+    recipe, _ = modules
+    _, policy_path = _write_policy(tmp_path, recipe, "groups")
+    policy = recipe._load_yaml(policy_path)
+    policy["tiers"]["light_perf"]["preset"] = "prefill_light_perf"
+    with pytest.raises(recipe.ValidationError, match="exactly one of groups or preset"):
+        recipe.validate_policy_structure(
+            policy, context="test policy", base_dir=tmp_path
+        )
+
+
+def test_legacy_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
+    recipe, runner = modules
+    recipe_path, policy_path = _write_policy(tmp_path, recipe, "groups")
+    policy = recipe._load_yaml(policy_path)
+    resolved = recipe.resolve_recipe(
+        recipe_path, policy_path=policy_path, base_dir=tmp_path, tier="light_perf"
     )
     commands = runner.commands(
         resolved, policy["tiers"]["light_perf"]["groups"], tmp_path, tmp_path
@@ -154,25 +240,41 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
     }
 
 
-@pytest.mark.parametrize("routing", ["zipf", "balanced"])
+@pytest.mark.parametrize(
+    "kind, routing", [("groups", "zipf"), ("groups", "balanced"), ("preset", "zipf")]
+)
 def test_run_measures_when_torch_fingerprint_differs(
-    tmp_path, monkeypatch, modules, routing
+    tmp_path, monkeypatch, modules, kind, routing
 ):
     recipe, runner = modules
-    policy = recipe._load_yaml(POLICY)
+    source = tmp_path / "source"
+    recipe_path, policy_path = _write_policy(source, recipe, kind)
+    monkeypatch.setattr(recipe, "REPO_ROOT", source)
     baseline = json.loads(BASELINE.read_text())
+    baseline["config"] = {"sdk_sha256": "e" * 64, "torch_sha256": "d" * 64}
+    for metric in baseline["metrics"].values():
+        metric["cv"] = 0
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
-    for name in baseline["config"]["checkpoint_files_sha256"]:
+    for name in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+    ):
         (checkpoint / name).write_bytes(b"{}\n")
     baseline_path = tmp_path / BASELINE.relative_to(ROOT)
     baseline_path.parent.mkdir(parents=True)
     runner.write_json(baseline_path, baseline)
-    runner.write_json(tmp_path / "provenance.json", baseline["provenance"])
+    runner.write_json(tmp_path / "provenance.json", {"commits": {}})
     image_stack = tmp_path / "image-stack.json"
     runner.write_json(
         image_stack,
         {"sdk_sha256": baseline["config"]["sdk_sha256"], "torch_sha256": "f" * 64},
+    )
+
+    resolved = recipe.resolve_recipe(
+        recipe_path, policy_path=policy_path, tier="light_perf", model_dir=checkpoint
     )
 
     def add_forward_args(parser):
@@ -181,6 +283,16 @@ def test_run_measures_when_torch_fingerprint_differs(
             choices.append("zipf")
             parser.add_argument("--exclude-sampler", action="store_true")
         parser.add_argument("--routing", choices=choices)
+        if kind == "preset":
+            for flag, value, _ in recipe._parse_flag_entries(resolved["flags"]):
+                parser.add_argument(
+                    flag, action="store_true" if value is None else "store"
+                )
+            parser.add_argument("--model")
+            parser.add_argument("--iters", type=int)
+            parser.add_argument("--samples", type=int)
+            parser.add_argument("--case", action="append")
+            parser.add_argument("--output-json")
 
     imports = {
         "torch": SimpleNamespace(
@@ -194,6 +306,7 @@ def test_run_measures_when_torch_fingerprint_differs(
         "vllm.platforms": SimpleNamespace(
             current_platform=SimpleNamespace(is_ppu=lambda: True)
         ),
+        "vllm.plugins": SimpleNamespace(load_general_plugins=lambda: None),
         "vllm.benchmarks.forward.main": SimpleNamespace(add_cli_args=add_forward_args),
         "vllm.utils.argparse_utils": SimpleNamespace(
             FlexibleArgumentParser=argparse.ArgumentParser
@@ -209,12 +322,11 @@ def test_run_measures_when_torch_fingerprint_differs(
     launch = Mock()
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "run_benchmark", launch)
-    monkeypatch.setattr(
-        runner, "read_measurements", lambda *_, **__: baseline["metrics"]
-    )
+    measurements = Mock(return_value=baseline["metrics"])
+    monkeypatch.setattr(runner, "read_measurements", measurements)
     args = SimpleNamespace(
-        recipe=ROOT / policy["recipe"],
-        policy=POLICY,
+        recipe=recipe_path,
+        policy=policy_path,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
         capture_baseline=False,
@@ -225,6 +337,18 @@ def test_run_measures_when_torch_fingerprint_differs(
     command = launch.call_args.args[0]
     assert command[command.index("--routing") + 1] == routing
     assert ("--exclude-sampler" in command) == (routing == "zipf")
+    if kind == "preset":
+        assert command[command.index("--no-python") + 1 :] == resolved["argv"]
+        assert launch.call_args.kwargs["cwd"] == args.results_dir
+    else:
+        assert runner.VLLM_CLI_MODULE in command
+    measurements.assert_called_once_with(
+        args.results_dir / "prefill.json",
+        dict.fromkeys(baseline["metrics"], []),
+        8,
+        routing=routing,
+        sample_count=6 if kind == "preset" else 100,
+    )
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
     assert {"checkpoint_files_sha256", "torch_sha256"} <= set(
@@ -277,6 +401,10 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     from ppu_notify_summary import JobExecution, make_payload
 
     baseline = json.loads(BASELINE.read_text())
+    baseline["config"] = {"torch_sha256": "baseline"}
+    baseline["metrics"] = {
+        name: {**metric, "cv": 0} for name, metric in baseline["metrics"].items()
+    }
     baseline_us = baseline["metrics"]["prefill_16k"]["median_us"]
     current = {
         **baseline,
