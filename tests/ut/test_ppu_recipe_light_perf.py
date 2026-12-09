@@ -198,6 +198,7 @@ def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
     assert "--no-enable-prefix-caching" in prefill
     assert "--tool-call-parser" not in prefill
     assert "--engram-config" in prefill
+    assert prefill[prefill.index("--gpu-memory-utilization") + 1] == "0.85"
     assert "--max-model-len=102528" in prefill
     assert not any(arg.startswith("--kv-cache-memory-bytes") for arg in prefill)
     assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
