@@ -162,6 +162,52 @@ def test_legacy_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
     ]
 
 
+def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
+    recipe, _ = modules
+    policy = recipe._load_yaml(POLICY)
+    resolved = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                str(CI_DIR / "ppu_recipe.py"),
+                "resolve",
+                "--recipe",
+                str(ROOT / policy["recipe"]),
+                "--policy",
+                str(POLICY),
+                "--tier",
+                "light_perf",
+                "--model-dir",
+                str(tmp_path),
+            ],
+            text=True,
+        )
+    )
+    assert resolved["preset"] == policy["tiers"]["light_perf"]["preset"]
+    prefill = resolved["argv"]
+    assert (
+        prefill
+        == recipe.resolve_recipe(
+            ROOT / policy["recipe"], preset="prefill_light_perf", model_dir=tmp_path
+        )["argv"]
+    )
+    assert prefill[:5] == ["vllm", "bench", "forward", "--model", str(tmp_path)]
+    assert "--exclude-sampler" in prefill
+    assert prefill[prefill.index("--load-format") + 1] == "dummy"
+    assert "--no-enable-prefix-caching" in prefill
+    assert "--tool-call-parser" not in prefill
+    assert "--engram-config" in prefill
+    assert "--max-model-len=102528" in prefill
+    assert not any(arg.startswith("--kv-cache-memory-bytes") for arg in prefill)
+    assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
+        "prefill_4k=4096",
+        "prefill_16k=16384",
+        "prefill_64k=65536",
+        "prefill_100k=102400",
+    ]
+
+
 def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
     recipe, _ = modules
     policy = recipe._load_yaml(POLICY)
@@ -175,6 +221,75 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
         recipe.validate_policy_structure(
             policy, context="light_perf", base_dir=tmp_path
         )
+
+
+def test_variant_command_overrides_preset_command(tmp_path, modules):
+    recipe, _ = modules
+    model = ROOT / recipe._load_yaml(POLICY)["recipe"]
+    doc = recipe._load_yaml(model)
+    preset = doc["presets"]["prefill_light_perf"]
+    command = [
+        "vllm",
+        "bench",
+        "forward",
+        "--case",
+        "probe=1",
+        "--output-json",
+        "prefill.json",
+    ]
+    preset["variant_overrides"] = {"default": {"command": command}}
+    fixture = tmp_path / "recipe.yaml"
+    fixture.write_text(yaml.safe_dump(doc))
+    resolved = recipe.resolve_recipe(fixture, preset="prefill_light_perf")
+    argv = resolved["argv"]
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--case"] == ["probe=1"]
+    assert (
+        resolved["config_digest"]
+        != recipe.resolve_recipe(model, preset="prefill_light_perf")["config_digest"]
+    )
+
+
+@pytest.mark.parametrize(
+    "command,error",
+    [
+        (["vllm", "serve"], "vllm bench forward"),
+        (
+            ["vllm", "bench", "forward", "--output-json", "../prefill.json"],
+            "prefill.json",
+        ),
+        (
+            ["vllm", "bench", "forward", "--output-json", "prefill.json"],
+            "at least one --case",
+        ),
+        (
+            [
+                "vllm",
+                "bench",
+                "forward",
+                "--case",
+                "same=1",
+                "--case",
+                "same=2",
+                "--output-json",
+                "prefill.json",
+            ],
+            "unique NAME=SHAPE",
+        ),
+    ],
+)
+@pytest.mark.parametrize("variant_override", [False, True])
+def test_prefill_preset_rejects_invalid_command(
+    modules, command, error, variant_override
+):
+    recipe, _ = modules
+    doc = recipe._load_yaml(ROOT / recipe._load_yaml(POLICY)["recipe"])
+    preset = doc["presets"]["prefill_light_perf"]
+    if variant_override:
+        preset["variant_overrides"] = {"default": {"command": command}}
+    else:
+        preset["command"] = command
+    with pytest.raises(recipe.ValidationError, match=error):
+        recipe.validate_serving_recipe_structure(doc, context="test recipe")
 
 
 def test_snapshot_provenance_supports_commit_and_local_cache_ref(tmp_path, modules):
@@ -263,6 +378,13 @@ def test_run_measures_when_torch_fingerprint_differs(
         "model.safetensors.index.json",
     ):
         (checkpoint / name).write_bytes(b"{}\n")
+    runner.write_json(
+        checkpoint / "config.json",
+        {
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "mxfp4"},
+        },
+    )
     baseline_path = tmp_path / BASELINE.relative_to(ROOT)
     baseline_path.parent.mkdir(parents=True)
     runner.write_json(baseline_path, baseline)
@@ -331,6 +453,7 @@ def test_run_measures_when_torch_fingerprint_differs(
         image_stack=image_stack,
         capture_baseline=False,
         local_checkpoint=None,
+        assets_map=None,
     )
     assert runner.run(args) == 0
     launch.assert_called_once()
@@ -356,6 +479,206 @@ def test_run_measures_when_torch_fingerprint_differs(
     )
     assert {case["case"]: case["status"] for case in summary["cases"]} == dict.fromkeys(
         baseline["metrics"], "PASS"
+    )
+
+
+@pytest.mark.parametrize(
+    "capture, mounted", [(True, False), (True, True), (False, False)]
+)
+def test_run_launches_resolved_preset_and_round_trips_baseline(
+    tmp_path, monkeypatch, modules, capture, mounted
+):
+    recipe, runner = modules
+    policy = recipe._load_yaml(POLICY)
+    baseline = json.loads(BASELINE.read_text())
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    for name in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+    ):
+        (checkpoint / name).write_bytes(b"{}\n")
+    quant = {"quant_method": "mxfp4"}
+    config = {"model_type": "deepseek_v41"}
+    if capture:
+        config["text_config"] = {"quantization_config": quant}
+    else:
+        config["quantization_config"] = quant
+    runner.write_json(checkpoint / "config.json", config)
+    baseline_name = BASELINE.name
+    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
+    baseline_path.parent.mkdir(parents=True)
+    if not capture:
+        runner.write_json(baseline_path, baseline)
+    runner.write_json(tmp_path / "provenance.json", {"commits": {}})
+    image_stack = tmp_path / "image-stack.json"
+    runner.write_json(
+        image_stack,
+        {"sdk_sha256": "e" * 64, "torch_sha256": "f" * 64},
+    )
+
+    resolved = recipe.resolve_recipe(
+        ROOT / policy["recipe"],
+        policy_path=POLICY,
+        tier="light_perf",
+        model_dir=checkpoint,
+    )
+
+    def add_forward_args(parser):
+        for flag, value, _ in recipe._parse_flag_entries(resolved["flags"]):
+            parser.add_argument(flag, action="store_true" if value is None else "store")
+        for flag in (
+            "--model",
+            "--seed",
+            "--kv-len-jitter",
+            "--routing",
+            "--output-json",
+        ):
+            parser.add_argument(flag)
+        parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--iters", type=int)
+        parser.add_argument("--samples", type=int)
+        parser.add_argument("--case", action="append")
+
+    imports = {
+        "torch": SimpleNamespace(
+            cuda=SimpleNamespace(
+                device_count=lambda: 8, get_device_name=lambda _: "ZW-M890P"
+            )
+        ),
+        "huggingface_hub": SimpleNamespace(
+            snapshot_download=lambda *_, **__: checkpoint
+        ),
+        "vllm.platforms": SimpleNamespace(
+            current_platform=SimpleNamespace(is_ppu=lambda: True)
+        ),
+        "vllm.plugins": SimpleNamespace(load_general_plugins=lambda: None),
+        "vllm.benchmarks.forward.main": SimpleNamespace(add_cli_args=add_forward_args),
+        "vllm.utils.argparse_utils": SimpleNamespace(
+            FlexibleArgumentParser=argparse.ArgumentParser
+        ),
+        "vllm.benchmarks.forward.shapes": SimpleNamespace(
+            parse_case=lambda raw: SimpleNamespace(
+                name=raw.partition("=")[0], requests=[]
+            )
+        ),
+    }
+    for name, module in imports.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    launch = Mock()
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "run_benchmark", launch)
+    measurements = Mock(
+        return_value={
+            name: {**metric, "cv": 0.0} for name, metric in baseline["metrics"].items()
+        }
+    )
+    monkeypatch.setattr(runner, "read_measurements", measurements)
+    args = SimpleNamespace(
+        recipe=ROOT / policy["recipe"],
+        policy=POLICY,
+        results_dir=tmp_path / "results",
+        image_stack=image_stack,
+        capture_baseline=capture,
+        local_checkpoint=checkpoint if capture and not mounted else None,
+        assets_map=None,
+    )
+    if mounted:
+        args.assets_map = tmp_path / "assets.json"
+        runner.write_json(
+            args.assets_map, {"deepseek-v4.1-flash-mxfp4": str(checkpoint)}
+        )
+        imports["huggingface_hub"].snapshot_download = Mock(side_effect=AssertionError)
+    if not capture:
+        misplaced = baseline_path.parents[1] / "810e" / baseline_name
+        misplaced.parent.mkdir()
+        baseline_path.rename(misplaced)
+        with pytest.raises(FileNotFoundError) as missing:
+            runner.run(args)
+        assert Path(missing.value.filename) == baseline_path
+        launch.assert_not_called()
+        misplaced.rename(baseline_path)
+    assert runner.run(args) == 0
+    launch.assert_called_once()
+    assert launch.call_args.args[0] == [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--local-addr=127.0.0.1",
+        "--shutdown-timeout=20",
+        "--nproc-per-node=8",
+        "--no-python",
+        *resolved["argv"],
+    ]
+    assert launch.call_args.kwargs["cwd"] == args.results_dir
+    measurements.assert_called_once_with(
+        args.results_dir / "prefill.json",
+        dict.fromkeys(baseline["metrics"], []),
+        8,
+        routing="zipf",
+        sample_count=100,
+    )
+    summary = json.loads((args.results_dir / "summary.json").read_text())
+    assert summary["status"] == "pass"
+    measurement = json.loads((args.results_dir / "measurement.json").read_text())
+    assert measurement["config"]["hardware"] == resolved["hardware"]
+    assert measurement["config"]["precision"] == resolved["precision"]
+    assert measurement["config"]["variant"] == resolved["variant"]
+    if mounted:
+        assert measurement["provenance"]["checkpoint_source"] == "mounted_checkpoint"
+    assert "config_mismatch" not in summary
+    if capture:
+        captured = json.loads((args.results_dir / baseline_name).read_text())
+        assert captured == baseline
+        assert set(captured) == {"schema_version", "metrics"}
+        assert all(
+            set(metric) == {"median_us"} for metric in captured["metrics"].values()
+        )
+    else:
+        assert {
+            case["case"]: case["status"] for case in summary["cases"]
+        } == dict.fromkeys(baseline["metrics"], "PASS")
+
+    runner.write_json(
+        checkpoint / "config.json",
+        {
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "compressed-tensors"},
+        },
+    )
+    launch.reset_mock()
+    with pytest.raises(
+        ValueError, match=f"Expected a DeepSeek V4.1 {resolved['precision']} checkpoint"
+    ):
+        runner.run(args)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "devices",
+    [
+        ["ZW-M890P"] * 8,
+        ["PPU-ZW810E"] * 7,
+        ["PPU-ZW810E"] * 7 + ["ZW-M890P"],
+        ["unknown"] * 8,
+    ],
+)
+def test_light_perf_rejects_wrong_board_or_count(modules, devices):
+    _, runner = modules
+    with pytest.raises(ValueError, match="requires 8 PPU-ZW810E"):
+        runner.baseline_chip({"hardware": "zhenwu_810e", "ppu_count": 8}, devices)
+
+
+def test_light_perf_selects_baseline_chip_for_matching_devices(modules):
+    _, runner = modules
+    assert (
+        runner.baseline_chip(
+            {"hardware": "zhenwu_810e", "ppu_count": 2}, ["PPU-ZW810E"] * 2
+        )
+        == "810e"
     )
 
 

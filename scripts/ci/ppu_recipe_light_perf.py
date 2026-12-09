@@ -23,6 +23,10 @@ VLLM_CLI_MODULE = "vllm.entrypoints.cli.main"
 REGRESSION_LIMIT = Decimal("1.05")
 MAX_CV = 0.15
 CASE_NAME = re.compile(r"[a-z0-9_]{1,64}")
+PERF_BOARDS = {
+    "zhenwu_m890": ("ZW-M890P", "890p"),
+    "zhenwu_810e": ("PPU-ZW810E", "810e"),
+}
 BASELINE_CONFIG_FIELDS = (
     "benchmark_args",
     "checkpoint_files_sha256",
@@ -255,11 +259,85 @@ def assess(current, baseline):
     return summary
 
 
+def baseline_chip(resolved, devices):
+    device_name, chip = PERF_BOARDS[resolved["hardware"]]
+    count = resolved["ppu_count"]
+    if devices != [device_name] * count:
+        raise ValueError(
+            f"Light perf requires {count} {device_name} devices, got {devices}"
+        )
+    return chip
+
+
+def verify_checkpoint_precision(resolved, checkpoint):
+    if resolved["model_id"] != "deepseek-ai/DeepSeek-V4.1-Flash":
+        return
+    from vllm_sail.models.deepseek_v41.config import is_w8a8_int8_export
+
+    config = json.loads((checkpoint / "config.json").read_text())
+    # DeepseekV41Config flattens text_config before applying top-level fields.
+    text_config = config.get("text_config") or {}
+    quant = (
+        config.get("quantization_config", text_config.get("quantization_config")) or {}
+    )
+    method = quant.get("quant_method")
+    precision = resolved["precision"]
+    matches = (precision == "mxfp4" and method == "mxfp4") or (
+        precision == "w8a8_int8"
+        and method == "compressed-tensors"
+        and is_w8a8_int8_export(quant)
+    )
+    if (
+        config.get("model_type") not in {"deepseek_v41", "deepseek_v41_text"}
+        or not matches
+    ):
+        raise ValueError(
+            f"Expected a DeepSeek V4.1 {precision} checkpoint for {resolved['hardware']}"
+        )
+
+
+def resolve_benchmark_checkpoint(args, resolved):
+    from huggingface_hub import snapshot_download
+    from ppu_recipe import resolve_recipe
+
+    if args.assets_map is not None:
+        benchmark = resolve_recipe(
+            args.recipe,
+            policy_path=args.policy,
+            tier="light_perf",
+            assets_map_path=args.assets_map,
+        )
+        checkpoint = Path(benchmark["resolved_model"])
+        if not checkpoint.is_absolute():
+            raise ValueError(
+                "Missing mounted checkpoint for the selected light perf variant"
+            )
+        return (
+            benchmark,
+            checkpoint,
+            {"checkpoint_source": "mounted_checkpoint", "checkpoint_revision": None},
+        )
+
+    if args.local_checkpoint is None:
+        checkpoint = Path(
+            snapshot_download(resolved["hf_model_id"], local_files_only=True)
+        )
+        info = snapshot_provenance(checkpoint)
+    else:
+        if not args.capture_baseline or not args.local_checkpoint.is_absolute():
+            raise ValueError("Local checkpoint paths require explicit baseline capture")
+        checkpoint = args.local_checkpoint
+        info = {"checkpoint_source": "local_export", "checkpoint_revision": None}
+    benchmark = resolve_recipe(
+        args.recipe, policy_path=args.policy, tier="light_perf", model_dir=checkpoint
+    )
+    return benchmark, checkpoint, info
+
+
 def run(args):
     from dataclasses import asdict
 
     import torch
-    from huggingface_hub import snapshot_download
     from ppu_recipe import _load_yaml, redact_and_verify_public_payload, resolve_recipe
     from vllm.benchmarks.forward.main import add_cli_args
     from vllm.benchmarks.forward.shapes import parse_case
@@ -272,24 +350,21 @@ def run(args):
     resolved = resolve_recipe(args.recipe, policy_path=args.policy, tier="light_perf")
     groups = policy["tiers"]["light_perf"].get("groups")
     count = resolved["ppu_count"]
+    if not current_platform.is_ppu():
+        raise ValueError("Lightweight performance regression requires a PPU platform")
     devices = [
         torch.cuda.get_device_name(rank) for rank in range(torch.cuda.device_count())
     ]
-    if not current_platform.is_ppu() or devices != ["ZW-M890P"] * count or count != 8:
-        raise ValueError("Lightweight performance regression requires eight M890 PPUs")
-    if args.local_checkpoint is not None:
-        if not args.capture_baseline or not args.local_checkpoint.is_absolute():
-            raise ValueError("Local checkpoint paths require explicit baseline capture")
-        checkpoint = args.local_checkpoint
-        checkpoint_info = {
-            "checkpoint_source": "local_export",
-            "checkpoint_revision": None,
-        }
-    else:
-        checkpoint = Path(
-            snapshot_download(resolved["resolved_model"], local_files_only=True)
-        )
-        checkpoint_info = snapshot_provenance(checkpoint)
+    chip = baseline_chip(resolved, devices)
+    baseline_name = f"{args.policy.stem}-light-perf.json"
+    baseline = None
+    if not args.capture_baseline:
+        path = ROOT / "tests/e2e/perf/baselines" / chip / baseline_name
+        baseline = json.loads(path.read_text())
+    benchmark, checkpoint, checkpoint_info = resolve_benchmark_checkpoint(
+        args, resolved
+    )
+    verify_checkpoint_precision(resolved, checkpoint)
     # The mounted export and the CI cache can use different directory layouts.
     checkpoint_files = (
         "config.json",
@@ -310,12 +385,6 @@ def run(args):
     forward_parser = FlexibleArgumentParser(add_help=False)
     add_cli_args(forward_parser)
     if groups is None:
-        benchmark = resolve_recipe(
-            args.recipe,
-            policy_path=args.policy,
-            tier="light_perf",
-            model_dir=checkpoint,
-        )
         forward_args = forward_parser.parse_args(benchmark["argv"][3:])
         argv = [*_torchrun_prefix(count), "--no-python", *benchmark["argv"]]
         cases = forward_args.case
@@ -329,7 +398,7 @@ def run(args):
         # Legacy groups support wheels that predate Zipf routing and timed sampling.
         routing = "zipf" if "zipf" in options["--routing"].choices else "balanced"
         argv = commands(
-            resolved,
+            benchmark,
             groups,
             checkpoint,
             output,
@@ -350,6 +419,9 @@ def run(args):
         "schema_version": 1,
         "config": {
             "recipe_config_digest": resolved["config_digest"],
+            "hardware": resolved["hardware"],
+            "variant": resolved["variant"],
+            "precision": resolved["precision"],
             "checkpoint_files_sha256": checkpoint_hashes,
             "devices": devices,
             "sdk_sha256": stack["sdk_sha256"],
@@ -364,17 +436,11 @@ def run(args):
         },
         "metrics": {},
     }
-    baseline_name = f"{args.policy.stem}-light-perf.json"
-    baseline = None
-    if not args.capture_baseline:
-        path = ROOT / "tests/e2e/perf/baselines/890p" / baseline_name
-        baseline = json.loads(path.read_text())
-
     write_json(
         output / "commands.json",
-        {"argv": {"prefill": argv}, "env": resolved["server_env"]},
+        {"argv": {"prefill": argv}, "env": benchmark["server_env"]},
     )
-    env = {**os.environ, **resolved["server_env"]}
+    env = {**os.environ, **benchmark["server_env"]}
     expected = {}
     for raw in cases:
         case = parse_case(raw)
@@ -529,7 +595,9 @@ def main():
     for name in ("recipe", "policy", "results-dir", "image-stack"):
         run_parser.add_argument(f"--{name}", type=Path, required=True)
     run_parser.add_argument("--capture-baseline", action="store_true")
-    run_parser.add_argument("--local-checkpoint", type=Path)
+    checkpoints = run_parser.add_mutually_exclusive_group()
+    checkpoints.add_argument("--local-checkpoint", type=Path)
+    checkpoints.add_argument("--assets-map", type=Path)
     sub.add_parser("publish")
     args = parser.parse_args()
     if args.action is None:
