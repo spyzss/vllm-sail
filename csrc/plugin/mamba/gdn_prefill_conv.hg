@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+// Adapted from vLLM csrc/mamba/gdn_prefill_conv.cu for native SAIL HGGC:
+// causal conv1d (width=4, no bias, SiLU) + Q/K/V split + Q/K L2 norm +
+// g/beta gating + conv_states writeback.
+//
+// One 32-thread warp per (sequence chunk, head), 4 channels per lane (D = 128).
+// Pure HGGC runtime/BF16 headers with zero CUDA SDK dependencies.
+
+#include "gdn_prefill_conv.h"
+
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <hggc_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+namespace ppu_gdn_conv {
+
+thread_local char g_last_err[512] = "";
+
+inline void set_last_error(const char* msg) {
+  if (msg) {
+    std::snprintf(g_last_err, sizeof(g_last_err), "%s", msg);
+  } else {
+    g_last_err[0] = '\0';
+  }
+}
+
+inline void set_hggc_error(const char* ctx, hggcError_t err) {
+  std::snprintf(g_last_err, sizeof(g_last_err), "%s: %s (code %d)", ctx,
+                hggcGetErrorString(err), static_cast<int>(err));
+}
+
+// RAII device guard ensuring caller's active PPU device is always restored.
+struct DeviceGuard {
+  int prev_device = -1;
+  bool switched = false;
+  hggcError_t err = hggcSuccess;
+
+  explicit DeviceGuard(int target_device) {
+    err = hggcGetDevice(&prev_device);
+    if (err != hggcSuccess) return;
+    if (prev_device != target_device) {
+      err = hggcSetDevice(target_device);
+      if (err == hggcSuccess) switched = true;
+    }
+  }
+
+  ~DeviceGuard() {
+    if (switched && prev_device >= 0) {
+      (void)hggcSetDevice(prev_device);
+    }
+  }
+
+  DeviceGuard(const DeviceGuard&) = delete;
+  DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
+
+#define DEVINL __device__ __forceinline__
+
+DEVINL float2 bf16x2_to_f32x2(uint32_t v) {
+  return {__uint_as_float(v << 16), __uint_as_float(v & 0xFFFF0000u)};
+}
+
+DEVINL float4 bf16x4_to_f32(uint2 v) {
+  float2 lo = bf16x2_to_f32x2(v.x);
+  float2 hi = bf16x2_to_f32x2(v.y);
+  return {lo.x, lo.y, hi.x, hi.y};
+}
+
+DEVINL uint2 f32_to_bf16x4(float4 f) {
+  union {
+    uint32_t u;
+    __ppu_bfloat162 v;
+  } lo, hi;
+  lo.v = __floats2bfloat162_rn(f.x, f.y);
+  hi.v = __floats2bfloat162_rn(f.z, f.w);
+  return {lo.u, hi.u};
+}
+
+DEVINL float2 ffma2(float2 a, float2 b, float2 c) {
+  return {fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y)};
+}
+
+DEVINL float2 fmul2(float2 a, float2 b) { return {a.x * b.x, a.y * b.y}; }
+
+DEVINL float silu_f32(float x) {
+  // The negative limit is zero even if a bf16 product overflowed to -inf.
+  return x < -104.0f ? 0.0f : x / (1.0f + __expf(-x));
+}
+
+struct KernelParams {
+  const __ppu_bfloat16* x;
+  const __ppu_bfloat16* w;
+  __ppu_bfloat16* state;
+  const int32_t* cache_indices;
+  int64_t stride_cache_indices;
+  const uint8_t* has_init;
+  int64_t stride_has_init;
+  const int32_t* qsl;
+  const __ppu_bfloat16* a;
+  const __ppu_bfloat16* b;
+  const float* A_log;
+  const void* dt_bias;
+  bool dt_bias_bf16;
+  __ppu_bfloat16* q;
+  __ppu_bfloat16* k;
+  __ppu_bfloat16* v;
+  float* g;
+  float* beta;
+  int32_t num_tokens;
+  int32_t num_seqs;
+  int64_t num_lines;
+  int32_t search_steps;
+  int32_t search_stride;
+  int64_t stride_x_token;
+  int64_t stride_state_seq;
+  int64_t stride_state_dim;
+  int64_t stride_state_token;
+  int64_t stride_a_token;
+  int64_t stride_b_token;
+  int32_t null_block_id;
+  int32_t H;
+  int32_t HV;
+  bool output_g_exp;
+  float beta_scale;
+};
+
+__device__ __noinline__ void gbeta_epilogue(
+    const __ppu_bfloat16* a, const __ppu_bfloat16* b, const float* A_log_p,
+    const void* dt_bias_p, bool dt_bias_bf16, float* g, float* beta,
+    int64_t stride_a, int64_t stride_b, int32_t HV, bool output_g_exp,
+    float beta_scale, int32_t hv, int32_t row0, int32_t end, int32_t seq_start,
+    int32_t lane) {
+  const float A_log = A_log_p[hv];
+  const float dt_bias =
+      dt_bias_bf16
+          ? __bfloat162float(
+                reinterpret_cast<const __ppu_bfloat16*>(dt_bias_p)[hv])
+          : static_cast<const float*>(dt_bias_p)[hv];
+  const float neg_exp_A = -__expf(A_log);
+  for (int64_t r = static_cast<int64_t>(row0) + lane; r < end; r += 32) {
+    int64_t tok = static_cast<int64_t>(seq_start) + r;
+    float av = __bfloat162float(a[tok * stride_a + hv]);
+    float bv = __bfloat162float(b[tok * stride_b + hv]);
+    float xg = av + dt_bias;
+    // In the negative tail softplus(x) rounds to exp(x). Combining the
+    // exponents keeps a finite gate even when the factors overflow/underflow.
+    float gv;
+    if (xg < -16.0f) {
+      gv = -__expf(A_log + xg);
+    } else {
+      float sp = xg > 20.0f ? xg : log1pf(__expf(xg));
+      gv = A_log > 88.0f ? -__expf(A_log + __logf(sp)) : neg_exp_A * sp;
+    }
+    if (output_g_exp) gv = __expf(gv);
+    g[tok * HV + hv] = gv;
+    beta[tok * HV + hv] = beta_scale / (1.0f + __expf(-bv));
+  }
+}
+
+__device__ __noinline__ void state_epilogue(int64_t stride_state_dim,
+                                            int64_t stride_state_token,
+                                            __ppu_bfloat16* state_head,
+                                            int32_t c0, int32_t seqlen,
+                                            bool load_init, const char* x_head,
+                                            int64_t xstep) {
+  // Last 3 inputs, with old state shifted in for short sequences (< 3 tokens).
+  // All reads precede the stores so short sequences never clobber shifted state.
+  // Raw uint16_t copies keep conv_states strictly bit-exact.
+  auto hist_row_raw = [&](int32_t pos, uint16_t out[4]) {
+    if (pos >= 0) {
+      uint2 packed = *reinterpret_cast<const uint2*>(
+          x_head + static_cast<int64_t>(pos) * xstep);
+      out[0] = static_cast<uint16_t>(packed.x & 0xFFFFu);
+      out[1] = static_cast<uint16_t>(packed.x >> 16);
+      out[2] = static_cast<uint16_t>(packed.y & 0xFFFFu);
+      out[3] = static_cast<uint16_t>(packed.y >> 16);
+      return;
+    }
+    if (load_init) {
+      const uint16_t* state_u16 = reinterpret_cast<const uint16_t*>(state_head);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        out[i] = state_u16[static_cast<int64_t>(c0 + i) * stride_state_dim +
+                           static_cast<int64_t>(3 + pos) * stride_state_token];
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; i++) out[i] = 0u;
+    }
+  };
+
+  uint16_t n0[4], n1[4], n2[4];
+  hist_row_raw(seqlen - 3, n0);
+  hist_row_raw(seqlen - 2, n1);
+  hist_row_raw(seqlen - 1, n2);
+
+  uint16_t* state_u16 = reinterpret_cast<uint16_t*>(state_head);
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    uint16_t* base = state_u16 + static_cast<int64_t>(c0 + i) * stride_state_dim;
+    base[0] = n0[i];
+    base[stride_state_token] = n1[i];
+    base[2 * stride_state_token] = n2[i];
+  }
+}
+
+template <int CHUNK>
+__global__ void __launch_bounds__(32, 16)
+    gdn_prefill_conv_kernel(KernelParams p) {
+  constexpr int D = 128;
+  constexpr int PF = 8;  // rows prefetched ahead in the register queue
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+  const int32_t total_heads = 2 * p.H + p.HV;
+  // 1D grid, head fastest: adjacent CTAs share x rows; no grid.y 65535 cap.
+  const int32_t head = static_cast<int32_t>(blockIdx.x) % total_heads;
+  const int32_t pid = static_cast<int32_t>(blockIdx.x) / total_heads;
+
+  // Radix-32 search: sequence s owns chunks [g(s), g(s+1)) with
+  // g(s) = (qsl[s] - qsl[0]) / CHUNK + s; find last s with g(s) <= pid.
+  const int32_t qsl0 = p.qsl[0];
+  if (qsl0 < 0 || qsl0 > p.num_tokens) return;
+  int32_t lo = 0;
+  int32_t stride = p.search_stride;
+  for (int32_t s = 0; s < p.search_steps; s++) {
+    int64_t idx = lo + static_cast<int64_t>(lane) * stride;
+    int32_t start = idx < p.num_seqs ? p.qsl[idx] : -1;
+    bool in = start >= qsl0 && start <= p.num_tokens;
+    int64_t g = in ? (start - qsl0) / CHUNK + idx : 0;
+    uint32_t ball = __ballot_sync(0xffffffffu, in && (g <= pid));
+    if (!ball) return;
+    lo += (static_cast<int32_t>(__popc(ball)) - 1) * stride;
+    stride /= 32;
+  }
+
+  const int32_t seq = lo;
+  const int32_t seq_start = p.qsl[seq];
+  const int32_t seq_end = p.qsl[seq + 1];
+  if (seq_start < qsl0 || seq_end <= seq_start || seq_end > p.num_tokens) return;
+  const int32_t seqlen = seq_end - seq_start;
+  const int32_t chunk = pid - ((seq_start - qsl0) / CHUNK + seq);
+  if (chunk < 0 || chunk > (seqlen - 1) / CHUNK) return;
+  const int32_t row0 = chunk * CHUNK;
+
+  const int32_t slot =
+      p.cache_indices[static_cast<int64_t>(seq) * p.stride_cache_indices];
+  if (slot < 0 || slot >= p.num_lines || slot == p.null_block_id) return;
+
+  const bool load_init =
+      p.has_init[static_cast<int64_t>(seq) * p.stride_has_init] != 0;
+  const int32_t end = seqlen - row0 < CHUNK ? seqlen : row0 + CHUNK;
+
+  const int32_t c0 = head * D + lane * 4;  // first of this thread's 4 channels
+  const __ppu_bfloat16* x_head =
+      p.x + static_cast<int64_t>(seq_start) * p.stride_x_token + c0;
+  __ppu_bfloat16* out_head;
+  int32_t out_stride;
+  if (head < p.H) {
+    out_head = p.q + static_cast<int64_t>(seq_start) * (p.H * D) + c0;
+    out_stride = p.H * D;
+  } else if (head < 2 * p.H) {
+    out_head =
+        p.k + static_cast<int64_t>(seq_start) * (p.H * D) + (c0 - p.H * D);
+    out_stride = p.H * D;
+  } else {
+    out_head =
+        p.v + static_cast<int64_t>(seq_start) * (p.HV * D) + (c0 - 2 * p.H * D);
+    out_stride = p.HV * D;
+  }
+  const int64_t xstep = p.stride_x_token * 2;
+  const int64_t ostep = static_cast<int64_t>(out_stride) * 2;
+  const char* x_base = reinterpret_cast<const char*>(x_head);
+  char* o_cur =
+      reinterpret_cast<char*>(out_head) + static_cast<int64_t>(row0) * ostep;
+
+  // 4 channels x 4 taps, as fp32 pairs.
+  float2 wt[4][2];  // [tap][channel pair]
+#pragma unroll
+  for (int pr = 0; pr < 2; pr++) {
+    const __ppu_bfloat16* wrow = p.w + static_cast<int64_t>(c0 + 2 * pr) * 4;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      wt[j][pr] = {__bfloat162float(wrow[j]), __bfloat162float(wrow[4 + j])};
+    }
+  }
+
+  // Input row `pos` of the sequence; before it, the conv state (or zero).
+  __ppu_bfloat16* state_head =
+      p.state + static_cast<int64_t>(slot) * p.stride_state_seq;
+  auto hist_row = [&](int32_t pos) -> float4 {
+    if (pos >= 0) {
+      return bf16x4_to_f32(*reinterpret_cast<const uint2*>(
+          x_base + static_cast<int64_t>(pos) * xstep));
+    }
+    float4 r = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (load_init) {
+      float* e = &r.x;
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        e[i] = __bfloat162float(
+            state_head[static_cast<int64_t>(c0 + i) * p.stride_state_dim +
+                       static_cast<int64_t>(3 + pos) * p.stride_state_token]);
+      }
+    }
+    return r;
+  };
+
+  float2 h0[2], h1[2], h2[2];  // [channel pair]
+  {
+    float4 t0 = hist_row(row0 - 3);
+    float4 t1 = hist_row(row0 - 2);
+    float4 t2 = hist_row(row0 - 1);
+    h0[0] = {t0.x, t0.y};
+    h0[1] = {t0.z, t0.w};
+    h1[0] = {t1.x, t1.y};
+    h1[1] = {t1.z, t1.w};
+    h2[0] = {t2.x, t2.y};
+    h2[1] = {t2.z, t2.w};
+  }
+
+  uint2 pf[PF];
+#pragma unroll
+  for (int j = 0; j < PF; j++) {
+    int32_t rj = row0 + j;
+    pf[j] = (rj < end)
+                ? *reinterpret_cast<const uint2*>(
+                      x_base + static_cast<int64_t>(rj) * xstep)
+                : uint2{0u, 0u};
+  }
+
+#pragma unroll 8
+  for (int32_t r = row0; r < end; r++) {
+    uint2 raw = pf[0];
+#pragma unroll
+    for (int j = 0; j < PF - 1; j++) pf[j] = pf[j + 1];
+    int64_t r_pf = static_cast<int64_t>(r) + PF;
+    pf[PF - 1] = (r_pf < end)
+                     ? *reinterpret_cast<const uint2*>(
+                           x_base + r_pf * xstep)
+                     : uint2{0u, 0u};
+
+    float2 cur0 = bf16x2_to_f32x2(raw.x);
+    float2 cur1 = bf16x2_to_f32x2(raw.y);
+    float2 a0 = fmul2(cur0, wt[3][0]);
+    float2 a1 = fmul2(cur1, wt[3][1]);
+    a0 = ffma2(h2[0], wt[2][0], a0);
+    a1 = ffma2(h2[1], wt[2][1], a1);
+    a0 = ffma2(h1[0], wt[1][0], a0);
+    a1 = ffma2(h1[1], wt[1][1], a1);
+    a0 = ffma2(h0[0], wt[0][0], a0);
+    a1 = ffma2(h0[1], wt[0][1], a1);
+
+    float4 y32 = {silu_f32(a0.x), silu_f32(a0.y), silu_f32(a1.x),
+                  silu_f32(a1.y)};
+
+    if (head < 2 * p.H) {
+      // L2-normalize q/k over the 128-dim head.
+      float s = y32.x * y32.x + y32.y * y32.y + y32.z * y32.z + y32.w * y32.w;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        s += __shfl_xor_sync(0xffffffffu, s, off);
+      }
+      float inv = rsqrtf(s + 1e-6f);
+      y32.x *= inv;
+      y32.y *= inv;
+      y32.z *= inv;
+      y32.w *= inv;
+    }
+
+    *reinterpret_cast<uint2*>(o_cur) = f32_to_bf16x4(y32);
+    o_cur += ostep;
+
+    h0[0] = h1[0];
+    h0[1] = h1[1];
+    h1[0] = h2[0];
+    h1[1] = h2[1];
+    h2[0] = cur0;
+    h2[1] = cur1;
+  }
+
+  if (head >= 2 * p.H) {
+    gbeta_epilogue(p.a, p.b, p.A_log, p.dt_bias, p.dt_bias_bf16, p.g, p.beta,
+                   p.stride_a_token, p.stride_b_token, p.HV, p.output_g_exp,
+                   p.beta_scale, head - 2 * p.H, row0, end, seq_start, lane);
+  }
+  if (chunk == 0) {
+    state_epilogue(p.stride_state_dim, p.stride_state_token, state_head, c0,
+                   seqlen, load_init, x_base, xstep);
+  }
+}
+
+template <int CHUNK>
+hggcError_t launch_chunk(const KernelParams& kp, int32_t num_tokens,
+                         hggcStream_t stream) {
+  int64_t num_heads = 2LL * kp.H + kp.HV;
+  int64_t chunks =
+      (static_cast<int64_t>(num_tokens) + CHUNK - 1) / CHUNK + kp.num_seqs;
+  int64_t grid_x = num_heads * chunks;
+  if (grid_x <= 0 || grid_x > 0x7fffffffLL) {
+    return hggcErrorInvalidConfiguration;
+  }
+  dim3 grid(static_cast<unsigned int>(grid_x));
+  gdn_prefill_conv_kernel<CHUNK><<<grid, 32, 0, stream>>>(kp);
+  return hggcGetLastError();
+}
+
+}  // namespace ppu_gdn_conv
+
+extern "C" int ppu_gdn_prefill_conv_launch(
+    int device_id, void* stream,
+    const ppu_gdn_prefill_conv_params_t* params) {
+  using namespace ppu_gdn_conv;
+  set_last_error(nullptr);
+  if (!params) {
+    set_last_error("ppu_gdn_prefill_conv: null params");
+    return PPU_GDN_PREFILL_CONV_ERR_INVALID_ARG;
+  }
+  if (params->num_tokens < 0 || params->num_seqs < 0 || params->H <= 0 ||
+      params->HV <= 0 || (2LL * params->H + params->HV) * 128 > INT32_MAX) {
+    set_last_error("ppu_gdn_prefill_conv: invalid token, sequence or head count");
+    return PPU_GDN_PREFILL_CONV_ERR_INVALID_ARG;
+  }
+  if (params->num_tokens == 0 || params->num_seqs == 0) {
+    return PPU_GDN_PREFILL_CONV_OK;
+  }
+  if (params->num_lines <= 0 || !params->x || !params->w || !params->state ||
+      !params->cache_indices || !params->has_init || !params->qsl) {
+    set_last_error("ppu_gdn_prefill_conv: null input tensor pointer");
+    return PPU_GDN_PREFILL_CONV_ERR_INVALID_ARG;
+  }
+  if (!params->q || !params->k) {
+    set_last_error("ppu_gdn_prefill_conv: null q/k output pointer");
+    return PPU_GDN_PREFILL_CONV_ERR_INVALID_ARG;
+  }
+  if (!params->a || !params->b || !params->A_log || !params->dt_bias ||
+      !params->v || !params->g || !params->beta) {
+    set_last_error("ppu_gdn_prefill_conv: null v/gating tensor pointer");
+    return PPU_GDN_PREFILL_CONV_ERR_INVALID_ARG;
+  }
+  if ((reinterpret_cast<uintptr_t>(params->x) & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(params->q) & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(params->k) & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(params->v) & 7u) != 0u ||
+      params->stride_x_token % 4 != 0) {
+    set_last_error("ppu_gdn_prefill_conv: x/q/k/v must be 8B-aligned");
+    return PPU_GDN_PREFILL_CONV_ERR_INVALID_ARG;
+  }
+
+  DeviceGuard guard(device_id);
+  if (guard.err != hggcSuccess) {
+    set_hggc_error("ppu_gdn_prefill_conv DeviceGuard", guard.err);
+    return PPU_GDN_PREFILL_CONV_ERR_RUNTIME;
+  }
+
+  KernelParams kp{};
+  kp.x = reinterpret_cast<const __ppu_bfloat16*>(params->x);
+  kp.w = reinterpret_cast<const __ppu_bfloat16*>(params->w);
+  kp.state = reinterpret_cast<__ppu_bfloat16*>(params->state);
+  kp.cache_indices = params->cache_indices;
+  kp.stride_cache_indices = params->stride_cache_indices;
+  kp.has_init = params->has_init;
+  kp.stride_has_init = params->stride_has_init;
+  kp.qsl = params->qsl;
+  kp.a = reinterpret_cast<const __ppu_bfloat16*>(params->a);
+  kp.b = reinterpret_cast<const __ppu_bfloat16*>(params->b);
+  kp.A_log = params->A_log;
+  kp.dt_bias = params->dt_bias;
+  kp.dt_bias_bf16 = params->dt_bias_bf16 != 0;
+  kp.q = reinterpret_cast<__ppu_bfloat16*>(params->q);
+  kp.k = reinterpret_cast<__ppu_bfloat16*>(params->k);
+  kp.v = reinterpret_cast<__ppu_bfloat16*>(params->v);
+  kp.g = params->g;
+  kp.beta = params->beta;
+  kp.num_tokens = params->num_tokens;
+  kp.num_seqs = params->num_seqs;
+  kp.num_lines = params->num_lines;
+
+  int32_t search_steps = 0;
+  int64_t pow32 = 1;
+  while (pow32 < params->num_seqs) {
+    pow32 *= 32;
+    search_steps++;
+  }
+  kp.search_steps = search_steps;
+  kp.search_stride = static_cast<int32_t>(search_steps > 0 ? pow32 / 32 : 1);
+
+  kp.stride_x_token = params->stride_x_token;
+  kp.stride_state_seq = params->stride_state_seq;
+  kp.stride_state_dim = params->stride_state_dim;
+  kp.stride_state_token = params->stride_state_token;
+  kp.stride_a_token = params->stride_a_token;
+  kp.stride_b_token = params->stride_b_token;
+  kp.null_block_id = params->null_block_id;
+  kp.H = params->H;
+  kp.HV = params->HV;
+  kp.output_g_exp = params->output_g_exp != 0;
+  kp.beta_scale = params->beta_scale;
+
+  hggcStream_t hggc_stream = reinterpret_cast<hggcStream_t>(stream);
+  hggcError_t err;
+  if (params->num_tokens <= 512) {
+    err = launch_chunk<16>(kp, params->num_tokens, hggc_stream);
+  } else if (params->num_tokens <= 2048) {
+    err = launch_chunk<32>(kp, params->num_tokens, hggc_stream);
+  } else {
+    err = launch_chunk<64>(kp, params->num_tokens, hggc_stream);
+  }
+  if (err != hggcSuccess) {
+    set_hggc_error("ppu_gdn_prefill_conv launch", err);
+    return PPU_GDN_PREFILL_CONV_ERR_RUNTIME;
+  }
+  return PPU_GDN_PREFILL_CONV_OK;
+}
+
+extern "C" const char* ppu_gdn_prefill_conv_last_error(void) {
+  return ppu_gdn_conv::g_last_err;
+}

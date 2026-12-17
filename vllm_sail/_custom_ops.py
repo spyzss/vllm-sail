@@ -27,12 +27,64 @@ logger = logging.getLogger(__name__)
 
 _ext_state: dict[str, bool | None] = {"_C": None, "_moe_C": None}
 _LORA_FAKES_REGISTERED = False
+_GDN_PREFILL_CONV_FAKE_REGISTERED = False
 _PPU_LORA_OPS = (
     "ppu_bgmv_shrink",
     "ppu_bgmv_expand_slice",
     "ppu_sgmv_shrink",
     "ppu_sgmv_expand_slice",
 )
+
+
+def _has_gdn_prefill_conv_op() -> bool:
+    # As for GDN decode, a schema alone is insufficient on PPU.
+    try:
+        return torch._C._dispatch_has_kernel_for_dispatch_key(
+            "_ppu_C::gdn_prefill_conv", "CUDA"
+        )
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _register_gdn_prefill_conv_fake() -> bool:
+    """Register FakeTensor impl for ``_ppu_C::gdn_prefill_conv`` once."""
+    global _GDN_PREFILL_CONV_FAKE_REGISTERED
+    if _GDN_PREFILL_CONV_FAKE_REGISTERED:
+        return True
+    if not _has_gdn_prefill_conv_op():
+        return False
+
+    try:
+
+        @torch.library.register_fake("_ppu_C::gdn_prefill_conv")
+        def _gdn_prefill_conv_fake(
+            x,
+            weight,
+            conv_states,
+            query_start_loc,
+            cache_indices,
+            has_initial_state,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            num_k_heads,
+            head_dim,
+            output_g_exp,
+            beta_scale,
+            null_block_id,
+        ):
+            return None
+    except (AttributeError, RuntimeError):
+        return False
+
+    _GDN_PREFILL_CONV_FAKE_REGISTERED = True
+    return True
 
 
 def _has_ppu_lora_ops() -> bool:
@@ -130,6 +182,7 @@ def _ext_loaded(name: str) -> bool:
             importlib.import_module(f"vllm_sail.{name}")
             if name == "_C":
                 _register_ppu_lora_fakes()
+                _register_gdn_prefill_conv_fake()
             loaded = True
         except ImportError as exc:
             logger.info(
@@ -153,6 +206,27 @@ def ensure_lora_ops_initialized() -> bool:
             return False
         return _register_ppu_lora_fakes()
     except (ImportError, AttributeError, RuntimeError):
+        return False
+
+
+def ensure_gdn_prefill_conv_initialized() -> bool:
+    """Ensure ``_ppu_C::gdn_prefill_conv`` and its FakeTensor impl are registered.
+
+    Fast-paths once registered so ``torch.compile(fullgraph=True)`` never hits
+    lazy extension loading or FakeTensor registration on the hot path. Returns
+    ``False`` cleanly when ``vllm_sail._C`` is unavailable or predates the op so
+    GDN prefill can fall back to the separate conv/post-conv kernels.
+    """
+    if _GDN_PREFILL_CONV_FAKE_REGISTERED:
+        return True
+    # Platform startup normally registers the op. A cold trace must fall back
+    # without importing an extension or mutating the dispatcher.
+    if torch.compiler.is_compiling():
+        return False
+    try:
+        _ext_loaded("_C")
+        return _register_gdn_prefill_conv_fake()
+    except (ImportError, OSError, AttributeError, RuntimeError):
         return False
 
 
@@ -453,4 +527,51 @@ def ppu_sgmv_expand_slice(
         scale,
         add_inputs,
         cast_acc_before_add,
+    )
+
+
+def gdn_prefill_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    num_k_heads: int,
+    head_dim: int,
+    output_g_exp: bool,
+    beta_scale: float,
+    null_block_id: int,
+) -> None:
+    """Fused GDN prefill causal conv1d + post-conv prep under ``torch.ops._ppu_C`` (fullgraph-safe)."""
+    torch.ops._ppu_C.gdn_prefill_conv(
+        x,
+        weight,
+        conv_states,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        num_k_heads,
+        head_dim,
+        output_g_exp,
+        beta_scale,
+        null_block_id,
     )
