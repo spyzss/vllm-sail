@@ -25,6 +25,12 @@ typedef enum {
 
 #define PPU_PUNICA_MAX_SLICES 3
 
+// Output rows and slices must be disjoint from each other and from all read
+// buffers. Shrink and zeroing are no-ops for M == 0 or R == 0. For SGMV,
+// active segments must be disjoint and each valid destination row must occur
+// at most once in the active part of the sorted permutation. Invalid row IDs
+// are ignored. Expand preserves inactive rows regardless of add_inputs.
+
 /**
  * Fused single-launch zeroing of 1..3 2D shrink output slices y_ptrs[s] ([M, R]).
  * Avoids launching 1..3 separate zero_() kernels before SGMV shrink when
@@ -87,7 +93,7 @@ int ppu_punica_bgmv_shrink(
  *     l = lora_indices[t]
  *     if l == -1 (or out of [0, num_loras)): leave y[t, ...] untouched.
  *     else:
- *       x_eff = (x_dtype == FP32) ? round_to<w_dtype>(x_s[t, r]) : x_s[t, r]
+ *       x_eff = round_to<w_dtype>(x_s[t, r])
  *       acc = scale * sum_{r=0}^{R-1} x_eff * B_s[l, n, r]      (in FP32)
  *       if cast_acc_before_add: acc = round_to<w_dtype>(acc)
  *       if add_inputs: acc += y[t, slice_offsets[s] + n]         (in FP32 before rounding)
@@ -172,7 +178,8 @@ int ppu_punica_sgmv_shrink(
  *   Reads x[orig_row, :] and writes y_s[orig_row, :] directly using
  *   orig_row = token_indices_sorted[seg_start + off] (when token_indices_sorted != NULL),
  *   eliminating all x_sorted / y_sorted scratch allocations and gather/scatter passes.
- *   Inactive (-1), OOB, and padding segments are never touched.
+ *   Skipped rows remain untouched here. For overwrite semantics the torch
+ *   binding first calls ppu_punica_zero_slices on the same stream.
  */
 int ppu_punica_sgmv_shrink_indexed(
     int device_id,
@@ -203,8 +210,8 @@ int ppu_punica_sgmv_shrink_indexed(
 
 /**
  * Prefill segmented multi-LoRA expand / expand_slice (pre-sorted rows, Tensor Core mma.sync.m16n8k16):
- *   Supports FP32 input x directly by rounding x to w_dtype on the fly in registers
- *   before Tensor Core mma.sync.m16n8k16 (exact parity with upstream Triton CAST_TYPE=True).
+ *   As in BGMV expand, x is converted to w_dtype before the dot product.
+ *   The FP32 path implements upstream Triton CAST_TYPE=True without a temporary.
  */
 int ppu_punica_sgmv_expand(
     int device_id,

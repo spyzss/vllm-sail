@@ -123,7 +123,7 @@ def _ref_expand(
         off, sz = offsets[s], sizes[s]
         for t, lid in enumerate(ids):
             if 0 <= lid < b3.size(0):
-                x_eff = xs[t].to(y_init.dtype).float() if xs.dtype == torch.float32 else xs[t].float()
+                x_eff = xs[t].to(y_init.dtype).float()
                 acc = scale * (x_eff @ b3[lid].float().T)
                 if cast_acc_before_add:
                     acc_cast = acc.to(y_init.dtype)
@@ -293,9 +293,7 @@ def test_multislice_asymmetric_shrink_and_expand_parity(ppu_lora_ops, dtype, mod
     assert torch.equal(y_out_fp32, y_out_cast)
     # Bit-exact preservation for base-only (-1) rows and out-of-slice columns.
     assert torch.equal(y_out_fp32[base_mask], y_init[base_mask])
-    assert torch.equal(
-        y_out_fp32[:, sum(slice_sizes) :], y_init[:, sum(slice_sizes) :]
-    )
+    assert torch.equal(y_out_fp32[:, sum(slice_sizes) :], y_init[:, sum(slice_sizes) :])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -312,7 +310,10 @@ def test_zero_copy_fp32_expand_unaligned_and_multi_rank(
     offsets = [4, 71]
     h_out = offsets[-1] + slice_sizes[-1] + 5
 
-    x_fp32 = [torch.randn((m, rank), dtype=torch.float32, device=device) * 0.3 for _ in range(2)]
+    x_fp32 = [
+        torch.randn((m, rank), dtype=torch.float32, device=device) * 0.3
+        for _ in range(2)
+    ]
     lora_b = [
         torch.randn((num_loras, 1, sz, rank), dtype=dtype, device=device) * 0.25
         for sz in slice_sizes
@@ -330,22 +331,62 @@ def test_zero_copy_fp32_expand_unaligned_and_multi_rank(
     if mode == "bgmv":
         no_lora = torch.tensor([False], dtype=torch.bool, device="cpu")
         ppu_lora_ops.ppu_bgmv_expand_slice(
-            x_fp32, lora_b, y_out, token_lora_ids, no_lora, offsets, slice_sizes, 0.75, True, True
+            x_fp32,
+            lora_b,
+            y_out,
+            token_lora_ids,
+            no_lora,
+            offsets,
+            slice_sizes,
+            0.75,
+            True,
+            True,
         )
         ppu_lora_ops.ppu_bgmv_expand_slice(
-            x_cast, lora_b, y_precast, token_lora_ids, no_lora, offsets, slice_sizes, 0.75, True, True
+            x_cast,
+            lora_b,
+            y_precast,
+            token_lora_ids,
+            no_lora,
+            offsets,
+            slice_sizes,
+            0.75,
+            True,
+            True,
         )
     else:
         seg_indptr, seg_lens, seg_loras, tok_sorted, no_lora = _build_segment_meta(
             token_lora_ids, pad_tokens=5
         )
         ppu_lora_ops.ppu_sgmv_expand_slice(
-            x_fp32, lora_b, y_out, seg_indptr, seg_lens, seg_loras, tok_sorted, no_lora,
-            offsets, slice_sizes, 0.75, True, True,
+            x_fp32,
+            lora_b,
+            y_out,
+            seg_indptr,
+            seg_lens,
+            seg_loras,
+            tok_sorted,
+            no_lora,
+            offsets,
+            slice_sizes,
+            0.75,
+            True,
+            True,
         )
         ppu_lora_ops.ppu_sgmv_expand_slice(
-            x_cast, lora_b, y_precast, seg_indptr, seg_lens, seg_loras, tok_sorted, no_lora,
-            offsets, slice_sizes, 0.75, True, True,
+            x_cast,
+            lora_b,
+            y_precast,
+            seg_indptr,
+            seg_lens,
+            seg_loras,
+            tok_sorted,
+            no_lora,
+            offsets,
+            slice_sizes,
+            0.75,
+            True,
+            True,
         )
 
     assert torch.equal(y_out, y_precast)
@@ -355,7 +396,10 @@ def test_zero_copy_fp32_expand_unaligned_and_multi_rank(
     tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
     torch.testing.assert_close(y_out, ref, rtol=tol, atol=tol)
     assert torch.equal(y_out[:, :4], y_init[:, :4])
-    assert torch.equal(y_out[:, offsets[-1] + slice_sizes[-1] :], y_init[:, offsets[-1] + slice_sizes[-1] :])
+    assert torch.equal(
+        y_out[:, offsets[-1] + slice_sizes[-1] :],
+        y_init[:, offsets[-1] + slice_sizes[-1] :],
+    )
     assert torch.equal(y_out[token_lora_ids == -1], y_init[token_lora_ids == -1])
 
 
@@ -663,7 +707,9 @@ def test_punica_wrapper_ppu_e2e_and_compile(ppu_lora_ops):
         [seg_indptr, torch.tensor([m], dtype=torch.int32, device=device)]
     )
 
-    sampler_lora_ids = torch.tensor([1, -1, 0, 1, -1, 0], dtype=torch.int32, device=device)
+    sampler_lora_ids = torch.tensor(
+        [1, -1, 0, 1, -1, 0], dtype=torch.int32, device=device
+    )
     p_indptr, p_lens, p_loras, p_sorted, p_no_lora = _build_segment_meta(
         sampler_lora_ids, pad_tokens=2
     )
@@ -714,7 +760,9 @@ def test_punica_wrapper_ppu_e2e_and_compile(ppu_lora_ops):
 
     # 2. add_lora_embedding
     x_emb = torch.randn((m, r), dtype=torch.bfloat16, device=device) * 0.25
-    lora_b_emb = torch.randn((num_loras, 1, h, r), dtype=torch.bfloat16, device=device) * 0.25
+    lora_b_emb = (
+        torch.randn((num_loras, 1, h, r), dtype=torch.bfloat16, device=device) * 0.25
+    )
     y_emb_init = torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5
     ref_emb = _ref_expand(
         [x_emb],
@@ -730,9 +778,16 @@ def test_punica_wrapper_ppu_e2e_and_compile(ppu_lora_ops):
 
     # 3. add_lora_logits
     x_log = torch.randn((m_logits, h), dtype=torch.bfloat16, device=device) * 0.25
-    lora_a_log = torch.randn((num_loras, 1, r, h), dtype=torch.bfloat16, device=device) * 0.25
-    lora_b_log = torch.randn((num_loras, 1, vocab, r), dtype=torch.bfloat16, device=device) * 0.25
-    y_log_init = torch.randn((m_logits, vocab), dtype=torch.bfloat16, device=device) * 0.5
+    lora_a_log = (
+        torch.randn((num_loras, 1, r, h), dtype=torch.bfloat16, device=device) * 0.25
+    )
+    lora_b_log = (
+        torch.randn((num_loras, 1, vocab, r), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    y_log_init = (
+        torch.randn((m_logits, vocab), dtype=torch.bfloat16, device=device) * 0.5
+    )
     ref_log_shrink = _ref_shrink(
         x_log,
         [lora_a_log],
@@ -763,7 +818,9 @@ def test_punica_wrapper_ppu_e2e_and_compile(ppu_lora_ops):
 
         eager = forward_linear(x, y_init)
         torch.testing.assert_close(eager, ref_out, rtol=2e-2, atol=2e-2)
-        compiled = torch.compile(forward_linear, fullgraph=True, backend="eager")(x, y_init)
+        compiled = torch.compile(forward_linear, fullgraph=True, backend="eager")(
+            x, y_init
+        )
         torch.testing.assert_close(compiled, eager, rtol=1e-3, atol=1e-3)
 
         def forward_emb(inp: torch.Tensor, base_y: torch.Tensor) -> torch.Tensor:
@@ -773,7 +830,9 @@ def test_punica_wrapper_ppu_e2e_and_compile(ppu_lora_ops):
 
         eager_emb = forward_emb(x_emb, y_emb_init)
         torch.testing.assert_close(eager_emb, ref_emb, rtol=2e-2, atol=2e-2)
-        assert torch.equal(eager_emb[token_lora_ids == -1], y_emb_init[token_lora_ids == -1])
+        assert torch.equal(
+            eager_emb[token_lora_ids == -1], y_emb_init[token_lora_ids == -1]
+        )
         compiled_emb = torch.compile(forward_emb, fullgraph=True, backend="eager")(
             x_emb, y_emb_init
         )
@@ -793,3 +852,205 @@ def test_punica_wrapper_ppu_e2e_and_compile(ppu_lora_ops):
             x_log, y_log_init
         )
         torch.testing.assert_close(compiled_log, eager_log, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("mode", ["bgmv", "sgmv"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rank,shift", [(5, 1), (13, 0), (32, 1), (33, 0), (517, 1)])
+def test_expand_rounding_and_inactive_rows(ppu_lora_ops, mode, dtype, rank, shift):
+    # One long segment exercises both smOut passes, followed by a singleton.
+    ids = torch.tensor([0] * 67 + [-1, 1, 2], device="cuda", dtype=torch.int32)
+    m, width = ids.numel(), 65
+    x = torch.zeros(m, rank + shift, device="cuda")[:, shift:]
+    eps = torch.finfo(dtype).eps
+    x[:, 0] = 1 + eps / 2
+    x[:, -1] = eps / 2
+    w = torch.ones(2, width, rank, dtype=dtype, device="cuda")
+    if mode == "bgmv":
+        expand = ppu_lora_ops.ppu_bgmv_expand_slice
+        meta = (ids, torch.tensor([False]))
+    else:
+        expand = ppu_lora_ops.ppu_sgmv_expand_slice
+        meta = _build_segment_meta(ids, pad_tokens=3)
+    for add, cast in [(False, True), (True, True), (True, False)]:
+        storage = torch.full((m, width + 5), -1.0, dtype=dtype, device="cuda")
+        y = storage[:, 1:-1]
+        expected = storage.clone()
+        # Round the input tie to 1, then optionally round the dot product
+        # before adding -1. The unrounded residual is exactly eps / 2.
+        expected[(ids >= 0) & (ids < 2), 2 : width + 2] = (
+            (0.0 if cast else eps / 2) if add else 1.0
+        )
+        expand([x], [w], y, *meta, [1], [width], 1.0, add, cast)
+        torch.testing.assert_close(storage, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["bgmv", "sgmv"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_expand_nonfinite_and_subnormal_precast_parity(ppu_lora_ops, mode, dtype):
+    tiny = torch.finfo(dtype).tiny
+    values = [float("nan"), float("inf"), -float("inf"), tiny / 2, -tiny / 2, 1.0]
+    x = torch.zeros(len(values), 16, device="cuda")
+    x[:, 0] = torch.tensor(values, device="cuda")
+    ids = torch.zeros(len(values), device="cuda", dtype=torch.int32)
+    w = torch.ones(1, 9, 16, dtype=dtype, device="cuda")
+    if mode == "bgmv":
+        expand = ppu_lora_ops.ppu_bgmv_expand_slice
+        meta = (ids, torch.tensor([False]))
+    else:
+        expand = ppu_lora_ops.ppu_sgmv_expand_slice
+        meta = _build_segment_meta(ids)
+    fused = torch.zeros(len(values), 9, dtype=dtype, device="cuda")
+    precast = torch.zeros_like(fused)
+    for inp, out in [(x, fused), (x.to(dtype), precast)]:
+        expand([inp], [w], out, *meta, [0], [9], 1.0, False, True)
+    torch.testing.assert_close(fused, precast, atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(
+        fused[:3, 0], x[:3, 0].to(dtype), atol=0, rtol=0, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("add", [False, True])
+def test_sgmv_invalid_segments_and_indices(ppu_lora_ops, add):
+    def idx(values):
+        return torch.tensor(values, device="cuda", dtype=torch.int64)
+
+    # Only positions 0, 1, 2 and 6 belong to a valid active segment.
+    # Positions 1 and 2 have invalid row indices and must be skipped.
+    meta = (
+        idx([-1, 8, 4, 0, 3, 4, 6]),
+        idx([1, 1, 0, 3, 1, 2, 2**63 - 1]),
+        idx([0, 0, 0, 0, -1, 1, 0]),
+        idx([5, -1, 2**32, 0, 1, 2, 3]),
+        torch.tensor([False]),
+    )
+    x = torch.arange(1, 8, device="cuda", dtype=torch.float16)[:, None]
+    w = torch.ones(1, 5, 1, device="cuda", dtype=x.dtype)
+    for op in ["shrink", "expand"]:
+        y = torch.full((7, 5), -2.0, device="cuda", dtype=x.dtype)
+        expected = torch.zeros_like(y) if op == "shrink" and not add else y.clone()
+        expected[5] = 6 - 2 * add
+        expected[3] = 4 - 2 * add
+        if op == "shrink":
+            ppu_lora_ops.ppu_sgmv_shrink(x, [w], [y], *meta, 1.0, add)
+        else:
+            ppu_lora_ops.ppu_sgmv_expand_slice(
+                [x.float()], [w], y, *meta, [0], [5], 1.0, add, True
+            )
+        assert torch.equal(y, expected)
+
+
+@pytest.mark.parametrize(
+    "mode,m,r",
+    [("bgmv", 65537, 9), ("sgmv", 1, 5), ("sgmv", 1025, 23), ("sgmv", 2113, 67)],
+)
+def test_strided_shrink_and_grid_tails(ppu_lora_ops, mode, m, r):
+    h = 65
+    x = torch.ones(m, h, dtype=torch.float16, device="cuda")
+    w = torch.ones(1, r, h, dtype=x.dtype, device="cuda")
+    ids = torch.arange(m, device="cuda", dtype=torch.int32) % 3 - 1
+    ids[-1] = 0
+    storage = torch.full((m, 2, r + 2), 17.0, device="cuda")
+    ys = [storage[:, i, 1:-1] for i in range(2)]
+    if mode == "bgmv":
+        flag = torch.tensor([False])
+        ppu_lora_ops.ppu_bgmv_shrink(x, [w, w], ys, ids, flag, 1.0, False)
+        y = torch.full((m, 1), -2.0, device="cuda", dtype=x.dtype)
+        b = torch.ones(1, 1, r, dtype=x.dtype, device="cuda")
+        ppu_lora_ops.ppu_bgmv_expand_slice(
+            [ys[0]], [b], y, ids, flag, [0], [1], 1.0, False, False
+        )
+        assert torch.equal(y[:, 0], torch.where(ids == 0, h * r, -2).to(x.dtype))
+    else:
+        ppu_lora_ops.ppu_sgmv_shrink(
+            x, [w, w], ys, *_build_segment_meta(ids), 1.0, False
+        )
+    expected = ((ids == 0).float() * h)[:, None].expand(m, r)
+    for out in ys:
+        assert torch.equal(out, expected)
+    assert (storage[:, :, 0] == 17).all() and (storage[:, :, -1] == 17).all()
+
+
+@pytest.mark.parametrize("mode", ["bgmv", "sgmv"])
+def test_empty_shrink_and_alias_checks(ppu_lora_ops, mode):
+    for m, r in [(0, 8), (3, 0), (3, 8)]:
+        x = torch.ones((m, 8), dtype=torch.float16, device="cuda")
+        w = torch.ones((1, r, 8), device="cuda", dtype=x.dtype)
+        ids = torch.zeros(m, dtype=torch.int32, device="cuda")
+        if mode == "bgmv":
+            shrink = ppu_lora_ops.ppu_bgmv_shrink
+            expand = ppu_lora_ops.ppu_bgmv_expand_slice
+            meta = (ids, torch.tensor([False]))
+        else:
+            shrink = ppu_lora_ops.ppu_sgmv_shrink
+            expand = ppu_lora_ops.ppu_sgmv_expand_slice
+            meta = _build_segment_meta(ids)
+        if m == 0 or r == 0:
+            shrink(x, [w], [x[:, :r]], *meta, 1.0, False)
+            continue
+        with pytest.raises(RuntimeError, match="overlap"):
+            shrink(x, [w], [x], *meta, 1.0, False)
+        with pytest.raises(RuntimeError, match="overlap"):
+            expand([x], [w], x, *meta, [0], [8], 1.0, False, True)
+        with pytest.raises(RuntimeError, match="row stride"):
+            expand([x], [w], x[:1].expand_as(x), *meta, [0], [8], 1.0, True, True)
+        assert torch.equal(x, torch.ones_like(x))
+
+
+@pytest.mark.parametrize("mode", ["bgmv", "sgmv"])
+def test_mixed_half_expand_uses_weight_precision(ppu_lora_ops, mode):
+    # The fp16 increment vanishes when converted to the bf16 MMA operand.
+    x = torch.tensor([[1.0 + 2**-9, -1.0]], device="cuda", dtype=torch.float16)
+    b = torch.ones(1, 1, 2, dtype=torch.bfloat16, device="cuda")
+    y = torch.ones(1, 1, device="cuda", dtype=b.dtype)
+    ids = torch.zeros(1, device="cuda", dtype=torch.int32)
+    if mode == "bgmv":
+        ppu_lora_ops.ppu_bgmv_expand_slice(
+            [x], [b], y, ids, torch.tensor([False]), [0], [1], 1.0, False, True
+        )
+    else:
+        ppu_lora_ops.ppu_sgmv_expand_slice(
+            [x], [b], y, *_build_segment_meta(ids), [0], [1], 1.0, False, True
+        )
+    assert torch.equal(y, torch.zeros_like(y))
+
+
+def test_sgmv_invalid_dtype_does_not_zero_output(ppu_lora_ops):
+    ids = torch.zeros(2, device="cuda", dtype=torch.int32)
+    x = torch.ones(2, 5, dtype=torch.float32, device="cuda")
+    w = torch.ones(1, 5, 5, dtype=x.dtype, device="cuda")
+    y = torch.full_like(x, 17.0)
+    with pytest.raises(RuntimeError, match="fp16 or bf16"):
+        ppu_lora_ops.ppu_sgmv_shrink(x, [w], [y], *_build_segment_meta(ids), 1.0, False)
+    assert torch.equal(y, torch.full_like(x, 17.0))
+
+
+def test_current_stream_and_device_restoration(ppu_lora_ops):
+    previous = torch.cuda.current_device()
+    target = (previous + 1) % torch.cuda.device_count()
+    with torch.cuda.stream(torch.cuda.Stream(device=target)):
+        device = torch.device("cuda", target)
+        x = torch.ones(2, 5, dtype=torch.float16, device=device)
+        w = torch.ones(1, 5, 5, dtype=x.dtype, device=device)
+        ids = torch.tensor([0, -1], dtype=torch.int32, device=device)
+        meta = _build_segment_meta(ids)
+        buf = torch.full_like(x, 17.0, dtype=torch.float32)
+        y = torch.zeros_like(x)
+        with torch.cuda.device(previous):
+            for shrink, expand, route in (
+                (
+                    ppu_lora_ops.ppu_bgmv_shrink,
+                    ppu_lora_ops.ppu_bgmv_expand_slice,
+                    (ids, meta[-1]),
+                ),
+                (
+                    ppu_lora_ops.ppu_sgmv_shrink,
+                    ppu_lora_ops.ppu_sgmv_expand_slice,
+                    meta,
+                ),
+            ):
+                shrink(x, [w], [buf], *route, 1.0, False)
+                assert torch.cuda.current_device() == previous
+                expand([buf], [w], y, *route, [0], [5], 1.0, True, True)
+                assert torch.cuda.current_device() == previous
+        assert y.cpu().tolist() == [[50.0] * 5, [0.0] * 5]

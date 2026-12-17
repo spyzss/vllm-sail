@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -69,6 +70,13 @@ inline void extract_weight_2d_strides(const torch::stable::Tensor& w,
   row_stride = w.stride(ndim - 2);
 }
 
+inline void validate_expand_output(const torch::stable::Tensor& y) {
+  STD_TORCH_CHECK(y.is_cuda() && y.dim() == 2 && y.stride(1) == 1,
+                  "y must be a 2D PPU tensor with contiguous inner dim");
+  STD_TORCH_CHECK(y.stride(0) >= 0 && (y.size(0) <= 1 || y.stride(0) >= y.size(1)),
+                  "y has zero/negative/overlapping row stride");
+}
+
 inline void validate_disjoint_expand_slices(const int* slice_offsets,
                                             const int* slice_sizes,
                                             int num_slices,
@@ -88,13 +96,54 @@ inline void validate_disjoint_expand_slices(const int* slice_offsets,
   }
 }
 
+// Direct indexed kernels read inputs and routing metadata throughout the
+// launch. A write into any of those buffers can race another block or change
+// a block-uniform decision before a barrier. Check spans before zeroing, too.
+struct ByteSpan {
+  uintptr_t begin;
+  uintptr_t end;
+};
+
+ByteSpan byte_span(const torch::stable::Tensor& t) {
+  if (t.numel() == 0) return {0, 0};
+  const auto sizes = t.sizes();
+  const auto strides = t.strides();
+  uintptr_t span = 1;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    span += static_cast<uintptr_t>(sizes[i] - 1) * strides[i];
+  }
+  const auto begin = reinterpret_cast<uintptr_t>(t.const_data_ptr());
+  return {begin, begin + span * t.element_size()};
+}
+
+void check_read_buffers(
+    const ByteSpan* outputs, size_t count,
+    const std::vector<torch::stable::Tensor>& weights,
+    std::initializer_list<const torch::stable::Tensor*> inputs,
+    const std::vector<torch::stable::Tensor>* x_list = nullptr) {
+  auto check = [&](const torch::stable::Tensor& input) {
+    const auto in = byte_span(input);
+    for (size_t i = 0; i < count; ++i) {
+      const auto out = outputs[i];
+      STD_TORCH_CHECK(in.end <= out.begin || out.end <= in.begin,
+                      "Punica input and output storage spans overlap");
+    }
+  };
+  for (auto* input : inputs) check(*input);
+  for (const auto& weight : weights) check(weight);
+  if (x_list) {
+    for (const auto& x : *x_list) check(x);
+  }
+}
+
 inline void validate_disjoint_shrink_outputs(
     const std::vector<torch::stable::Tensor>& y_list,
     int64_t M,
-    int64_t R) {
+    int64_t R,
+    const std::vector<torch::stable::Tensor>& weights,
+    std::initializer_list<const torch::stable::Tensor*> inputs) {
   const size_t n = y_list.size();
-  uintptr_t starts[PPU_PUNICA_MAX_SLICES];
-  uintptr_t ends[PPU_PUNICA_MAX_SLICES];
+  ByteSpan outputs[PPU_PUNICA_MAX_SLICES];
   bool any_enclosing_overlap = false;
   for (size_t s = 0; s < n; ++s) {
     const auto& yi = y_list[s];
@@ -103,21 +152,15 @@ inline void validate_disjoint_shrink_outputs(
                     "y_list[s] must be 2D [M, R] with contiguous inner dim");
     STD_TORCH_CHECK(yi.stride(0) >= 0 && (M <= 1 || yi.stride(0) >= R),
                     "y_list[s] has zero/negative/overlapping row stride");
-    const uintptr_t base = reinterpret_cast<uintptr_t>(yi.const_data_ptr());
-    const uint64_t elem_b = static_cast<uint64_t>(yi.element_size());
-    const uint64_t span_elems =
-        (M > 0) ? (static_cast<uint64_t>(M - 1) *
-                       static_cast<uint64_t>(yi.stride(0)) +
-                   static_cast<uint64_t>(R))
-                : 0u;
-    starts[s] = base;
-    ends[s] = base + static_cast<uintptr_t>(span_elems * elem_b);
+    outputs[s] = byte_span(yi);
     for (size_t prev = 0; prev < s; ++prev) {
-      if (!(ends[s] <= starts[prev] || ends[prev] <= starts[s])) {
+      if (outputs[s].begin < outputs[prev].end &&
+          outputs[prev].begin < outputs[s].end) {
         any_enclosing_overlap = true;
       }
     }
   }
+  check_read_buffers(outputs, n, weights, inputs);
   if (!any_enclosing_overlap || M <= 0 || R <= 0) return;
 
   // Exact per-row byte-interval sweep: allows disjoint interleaved strided
@@ -168,7 +211,6 @@ void ppu_bgmv_shrink_op(
   const int H = checked_i32(x.size(1), "H");
   const int num_loras = checked_i32(lora_a_list[0].size(0), "num_loras");
   const int R = checked_i32(y_list[0].size(1), "R");
-  validate_disjoint_shrink_outputs(y_list, x.size(0), R);
 
   const ScalarType x_st = x.scalar_type();
   const ScalarType y_st = y_list[0].scalar_type();
@@ -198,9 +240,13 @@ void ppu_bgmv_shrink_op(
     y_row_strides[s] = y_list[s].stride(0);
   }
 
+  validate_disjoint_shrink_outputs(y_list, M, R, lora_a_list,
+                                   {&x, &lora_indices});
+
   // When !add_inputs, bgmv_shrink_kernel writes exact zeros for inactive/OOB
   // rows directly in-kernel, eliminating separate zero_() launches.
   const int dev_idx = static_cast<int>(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard guard(dev_idx);
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
   const int status = ppu_punica_bgmv_shrink(
       dev_idx, stream, x.const_data_ptr(), x.stride(0), w_ptrs, w_lora_strides,
@@ -229,10 +275,7 @@ void ppu_bgmv_expand_slice_op(
                       slice_offsets.size() == lora_b_list.size() &&
                       slice_sizes.size() == lora_b_list.size(),
                   "invalid slice metadata for ppu_bgmv_expand_slice");
-  STD_TORCH_CHECK(y.is_cuda() && y.dim() == 2 && y.stride(1) == 1,
-                  "y must be a 2D PPU tensor with contiguous inner dim");
-  STD_TORCH_CHECK(y.stride(0) >= 0 && (y.size(0) <= 1 || y.stride(0) >= y.size(1)),
-                  "y has zero/negative/overlapping row stride");
+  validate_expand_output(y);
   check_same_ppu_device(y, lora_indices, "lora_indices");
   const int idx64 = index_is_int64(lora_indices);
   STD_TORCH_CHECK(lora_indices.size(0) >= y.size(0),
@@ -279,8 +322,11 @@ void ppu_bgmv_expand_slice_op(
     sizes_i32[s] = sz_i32;
   }
   validate_disjoint_expand_slices(offsets_i32, sizes_i32, num_slices, H_out);
+  const ByteSpan output = byte_span(y);
+  check_read_buffers(&output, 1, lora_b_list, {&lora_indices}, &x_list);
 
   const int dev_idx = static_cast<int>(y.get_device_index());
+  torch::stable::accelerator::DeviceGuard guard(dev_idx);
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
   const int status = ppu_punica_bgmv_expand(
       dev_idx, stream, x_ptrs, x_row_strides, w_ptrs, w_lora_strides,
@@ -332,7 +378,6 @@ void ppu_sgmv_shrink_op(
                       seg_lens.size(0) >= num_segs &&
                       token_indices_sorted.size(0) >= M64,
                   "segment metadata shapes are inconsistent");
-  validate_disjoint_shrink_outputs(y_list, M64, R);
 
   const ScalarType x_st = x.scalar_type();
   const ScalarType y_st = y_list[0].scalar_type();
@@ -361,7 +406,15 @@ void ppu_sgmv_shrink_op(
     y_row_strides[s] = y_list[s].stride(0);
   }
 
+  validate_disjoint_shrink_outputs(
+      y_list, M, R, lora_a_list,
+      {&x, &seg_indptr, &seg_lens, &lora_indices, &token_indices_sorted});
+  STD_TORCH_CHECK(x_st == ScalarType::Half || x_st == ScalarType::BFloat16,
+                  "SGMV shrink input must be fp16 or bf16");
+  STD_TORCH_CHECK(H > 0 && num_loras > 0, "invalid SGMV shrink dimensions");
+
   const int dev_idx = static_cast<int>(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard guard(dev_idx);
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
   const int y_dt = to_punica_dtype(y_st);
 
@@ -405,10 +458,7 @@ void ppu_sgmv_expand_slice_op(
                       slice_offsets.size() == lora_b_list.size() &&
                       slice_sizes.size() == lora_b_list.size(),
                   "invalid slice metadata for ppu_sgmv_expand_slice");
-  STD_TORCH_CHECK(y.is_cuda() && y.dim() == 2 && y.stride(1) == 1,
-                  "y must be a 2D PPU tensor with contiguous inner dim");
-  STD_TORCH_CHECK(y.stride(0) >= 0 && (M64 <= 1 || y.stride(0) >= y.size(1)),
-                  "y has zero/negative/overlapping row stride");
+  validate_expand_output(y);
   check_same_ppu_device(y, seg_indptr, "seg_indptr");
   check_same_ppu_device(y, seg_lens, "seg_lens");
   check_same_ppu_device(y, lora_indices, "lora_indices");
@@ -466,10 +516,15 @@ void ppu_sgmv_expand_slice_op(
     sizes_i32[s] = sz_i32;
   }
   validate_disjoint_expand_slices(offsets_i32, sizes_i32, num_slices, H_out);
+  const ByteSpan output = byte_span(y);
+  check_read_buffers(
+      &output, 1, lora_b_list,
+      {&seg_indptr, &seg_lens, &lora_indices, &token_indices_sorted}, &x_list);
 
   // Direct zero-copy indexed SGMV expand (supports FP32 x with fused register
   // rounding into Tensor Core smA; zero scratch allocations or gather/scatter).
   const int dev_idx = static_cast<int>(y.get_device_index());
+  torch::stable::accelerator::DeviceGuard guard(dev_idx);
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
   const int status = ppu_punica_sgmv_expand_indexed(
       dev_idx, stream, x_ptrs, x_row_strides, w_ptrs, w_lora_strides,

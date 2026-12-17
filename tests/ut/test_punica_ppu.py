@@ -486,8 +486,74 @@ def test_punica_wrapper_add_lora_logits_routing_and_fallback(fake_punica_env) ->
     assert [name for name, _, _ in recorded] == ["super.add_lora_logits"]
     assert empty_allocs == []
 
+    # Reject incompatible weights and incomplete metadata before allocating.
+    recorded.clear()
+    wrong_dtype = _FakeTensor((2, 1, 8, 64), dtype="fp16")
+    wrapper.add_lora_logits(y_logits, x_logits, wrong_dtype, lora_b, 0.25)
+    assert [name for name, _, _ in recorded] == ["super.add_lora_logits"]
+    assert not empty_allocs
+    recorded.clear()
+    wrapper.prompt_mapping_meta.active_lora_ids = None
+    wrapper.add_lora_logits(y_logits, x_logits, lora_a, lora_b, 0.25)
+    assert [name for name, _, _ in recorded] == ["super.add_lora_logits"]
+    assert not empty_allocs
+
     # Missing prompt_mapping_meta falls back cleanly.
     recorded.clear()
     wrapper.prompt_mapping_meta = None
     wrapper.add_lora_logits(y_logits, x_logits, lora_a, lora_b, 0.25)
     assert [name for name, _, _ in recorded] == ["super.add_lora_logits"]
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_logits_uses_flattened_prompt_rows_and_owns_buffer(
+    fake_punica_env, is_prefill
+) -> None:
+    wrapper, recorded, allocations = fake_punica_env
+    wrapper.is_prefill = is_prefill
+    x = _FakeTensor((1, 2, 64))
+    y = _FakeTensor((1, 2, 96))
+    a = _FakeTensor((2, 1, 5, 64))
+    b = _FakeTensor((2, 1, 91, 5))
+
+    with pytest.raises(AssertionError, match="buffer"):
+        wrapper.add_lora_logits(y, x, a, b, 0.125, buffer=_FakeTensor((2, 5)))
+    assert not recorded and not allocations
+
+    wrapper.add_lora_logits(y, x, a, b, 0.125, add_inputs=False)
+    assert allocations == [((2, 5), "fp32", "cuda:0")]
+    assert recorded[0][1][2][0] is recorded[1][1][0][0]
+    (_, shrink, sh_kw), (_, expand, ex_kw) = recorded
+    assert shrink[0].shape == (2, 64) and shrink[1] == [a]
+    assert shrink[-1] == 0.125 and sh_kw["add_inputs"] is False
+    assert expand[1] == [b] and expand[2].shape == (2, 96)
+    assert expand[-3:] == ([0], [91], 1.0)
+    assert ex_kw == {"add_inputs": True, "cast_acc_before_add": True}
+    route = (
+        wrapper.prompt_mapping_meta.token_indices_sorted_by_lora_ids
+        if is_prefill
+        else wrapper.sampler_indices
+    )
+    assert shrink[-3] is expand[-5] is route
+    assert shrink[-2] is expand[-4] is wrapper.prompt_mapping_meta.no_lora_flag_cpu
+
+
+def test_interleaved_shrink_and_expand_slice_count(fake_punica_env) -> None:
+    wrapper, recorded, _ = fake_punica_env
+    x = _FakeTensor((4, 64))
+    a = (_FakeTensor((2, 5, 64)),) * 2
+    b = (_FakeTensor((2, 32, 5)),) * 2
+    buf = _FakeTensor((2, 4, 5), dtype="fp32", strides=(6, 12, 1))
+    wrapper.add_shrink(buf, x, a, 1.0)
+    assert recorded[0][0] == "bgmv_shrink"
+    with pytest.raises(AssertionError):
+        wrapper.add_expand(x, buf, b, (64,))
+    assert len(recorded) == 1
+
+
+def test_empty_rank_shrink_does_not_launch(fake_punica_env) -> None:
+    wrapper, recorded, allocations = fake_punica_env
+    wrapper.add_shrink(
+        _FakeTensor((1, 4, 0)), _FakeTensor((4, 64)), (_FakeTensor((2, 0, 64)),), 1.0
+    )
+    assert not recorded and not allocations
