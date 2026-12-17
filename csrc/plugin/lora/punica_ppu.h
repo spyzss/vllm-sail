@@ -26,10 +26,27 @@ typedef enum {
 #define PPU_PUNICA_MAX_SLICES 3
 
 /**
+ * Fused single-launch zeroing of 1..3 2D shrink output slices y_ptrs[s] ([M, R]).
+ * Avoids launching 1..3 separate zero_() kernels before SGMV shrink when
+ * add_inputs == 0 (ensuring base-only / uncovered rows are exact zeros).
+ */
+int ppu_punica_zero_slices(
+    int device_id,
+    void* stream,
+    void* const* y_ptrs,
+    const int64_t* y_row_strides,
+    int num_slices,
+    int M,
+    int R,
+    int y_dtype);
+
+/**
  * Decode multi-LoRA shrink (fused 1..3 slices in a single launch):
  *   For each slice s in [0, num_slices), token t in [0, M), rank r in [0, R):
  *     l = lora_indices[t]
- *     if l == -1 (or out of [0, num_loras)): leave y_s[t, r] untouched.
+ *     if l == -1 (or out of [0, num_loras)):
+ *       if add_inputs: leave y_s[t, r] untouched.
+ *       else:          write exact zero to y_s[t, r] (eliminates separate zero_() launch).
  *     else:
  *       acc = scale * sum_{k=0}^{H-1} x[t, k] * A_s[l, r, k]   (in FP32)
  *       if add_inputs: acc += y_s[t, r]                         (in FP32 before rounding)
@@ -70,9 +87,16 @@ int ppu_punica_bgmv_shrink(
  *     l = lora_indices[t]
  *     if l == -1 (or out of [0, num_loras)): leave y[t, ...] untouched.
  *     else:
- *       acc = scale * sum_{r=0}^{R-1} x_s[t, r] * B_s[l, n, r]  (in FP32)
+ *       x_eff = (x_dtype == FP32) ? round_to<w_dtype>(x_s[t, r]) : x_s[t, r]
+ *       acc = scale * sum_{r=0}^{R-1} x_eff * B_s[l, n, r]      (in FP32)
+ *       if cast_acc_before_add: acc = round_to<w_dtype>(acc)
  *       if add_inputs: acc += y[t, slice_offsets[s] + n]         (in FP32 before rounding)
  *       y[t, slice_offsets[s] + n] = cast<w_dtype>(acc)
+ *
+ * When x_dtype == FP32, each input element is rounded to w_dtype (BF16/FP16) on
+ * the fly in registers before the IEEE-FP32 FMA inner product, matching upstream
+ * Triton LoRA expand (CAST_TYPE=True) with zero temporary tensor allocation or
+ * extra cast kernel launch.
  *
  * Layouts:
  *   x_ptrs[s]      : [M, R] (row stride x_row_strides[s]), dtype in {FP16, BF16, FP32}
@@ -107,7 +131,7 @@ int ppu_punica_bgmv_expand(
     int w_dtype);
 
 /**
- * Prefill segmented multi-LoRA shrink (fused 1..3 slices, Tensor Core mma.sync.m16n8k16):
+ * Prefill segmented multi-LoRA shrink (pre-sorted rows, Tensor Core mma.sync.m16n8k16):
  *   For each segment g in [0, num_segs):
  *     seg_start = seg_indptr[g]
  *     seg_len   = (seg_lens != NULL) ? seg_lens[g] : (seg_indptr[g + 1] - seg_indptr[g])
@@ -144,14 +168,43 @@ int ppu_punica_sgmv_shrink(
     int y_dtype);
 
 /**
- * Prefill segmented multi-LoRA expand / expand_slice (fused 1..3 slices, Tensor Core mma.sync.m16n8k16):
- *   For each segment g in [0, num_segs):
- *     seg_start = seg_indptr[g]
- *     seg_len   = (seg_lens != NULL) ? seg_lens[g] : (seg_indptr[g + 1] - seg_indptr[g])
- *     l         = lora_indices[g]
- *     if seg_len <= 0 or l == -1 (or out of [0, num_loras)): skip segment (leave y untouched)
- *     else for each slice s in [0, num_slices), t in [seg_start, seg_start + seg_len), n in [0, slice_sizes[s]):
- *       y[t, slice_offsets[s] + n] = (add_inputs ? y[...] : 0) + scale * (x_s[t, :] . B_s[l, n, :])
+ * Zero-copy indexed prefill segmented multi-LoRA shrink:
+ *   Reads x[orig_row, :] and writes y_s[orig_row, :] directly using
+ *   orig_row = token_indices_sorted[seg_start + off] (when token_indices_sorted != NULL),
+ *   eliminating all x_sorted / y_sorted scratch allocations and gather/scatter passes.
+ *   Inactive (-1), OOB, and padding segments are never touched.
+ */
+int ppu_punica_sgmv_shrink_indexed(
+    int device_id,
+    void* stream,
+    const void* x,
+    int64_t x_stride_m,
+    const void* const* w_ptrs,
+    const int64_t* w_lora_strides,
+    const int64_t* w_row_strides,
+    void* const* y_ptrs,
+    const int64_t* y_row_strides,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int num_slices,
+    int M_total,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int x_dtype,
+    int y_dtype,
+    const void* token_indices_sorted,
+    int sorted_idx_is_int64);
+
+/**
+ * Prefill segmented multi-LoRA expand / expand_slice (pre-sorted rows, Tensor Core mma.sync.m16n8k16):
+ *   Supports FP32 input x directly by rounding x to w_dtype on the fly in registers
+ *   before Tensor Core mma.sync.m16n8k16 (exact parity with upstream Triton CAST_TYPE=True).
  */
 int ppu_punica_sgmv_expand(
     int device_id,
@@ -180,6 +233,43 @@ int ppu_punica_sgmv_expand(
     int cast_acc_before_add,
     int x_dtype,
     int w_dtype);
+
+/**
+ * Zero-copy indexed prefill segmented multi-LoRA expand / expand_slice:
+ *   Reads x_s[orig_row, :] (including FP32 with fused on-the-fly rounding to w_dtype)
+ *   and updates y[orig_row, slice_offsets[s] + n] directly using
+ *   orig_row = token_indices_sorted[seg_start + off], eliminating all x_sorted / y_sorted
+ *   scratch allocations, cast kernels, and gather/scatter passes.
+ */
+int ppu_punica_sgmv_expand_indexed(
+    int device_id,
+    void* stream,
+    const void* const* x_ptrs,
+    const int64_t* x_row_strides,
+    const void* const* w_ptrs,
+    const int64_t* w_lora_strides,
+    const int64_t* w_row_strides,
+    void* y,
+    int64_t y_stride_m,
+    int H_out,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int num_slices,
+    const int* slice_offsets,
+    const int* slice_sizes,
+    int M_total,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add,
+    int x_dtype,
+    int w_dtype,
+    const void* token_indices_sorted,
+    int sorted_idx_is_int64);
 
 /**
  * Retrieve last error message string (thread-local static buffer).

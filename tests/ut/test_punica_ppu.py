@@ -36,11 +36,14 @@ class _FakeTensor:
         is_cuda: bool = True,
         device: str = "cuda:0",
         strides: tuple[int, ...] | None = None,
+        forbid_to: bool = False,
     ) -> None:
         self.shape = tuple(shape)
         self.dtype = dtype
         self.is_cuda = is_cuda
         self.device = device
+        self.forbid_to = forbid_to
+        self.to_calls = 0
         if strides is None:
             st = [1] * len(shape)
             for i in range(len(shape) - 2, -1, -1):
@@ -72,13 +75,38 @@ class _FakeTensor:
             cols = shape[1]
             rows = self.numel() // cols
             return _FakeTensor(
-                (rows, cols), dtype=self.dtype, is_cuda=self.is_cuda, device=self.device
+                (rows, cols),
+                dtype=self.dtype,
+                is_cuda=self.is_cuda,
+                device=self.device,
+                forbid_to=self.forbid_to,
             )
         return _FakeTensor(
-            tuple(shape), dtype=self.dtype, is_cuda=self.is_cuda, device=self.device
+            tuple(shape),
+            dtype=self.dtype,
+            is_cuda=self.is_cuda,
+            device=self.device,
+            forbid_to=self.forbid_to,
+        )
+
+    def unsqueeze(self, dim: int) -> _FakeTensor:
+        assert dim == 0
+        leading_stride = self._strides[0] * max(self.shape[0], 1) if self.shape else 1
+        return _FakeTensor(
+            (1, *self.shape),
+            dtype=self.dtype,
+            is_cuda=self.is_cuda,
+            device=self.device,
+            strides=(leading_stride, *self._strides),
+            forbid_to=self.forbid_to,
         )
 
     def to(self, dtype: str) -> _FakeTensor:
+        self.to_calls += 1
+        if self.forbid_to:
+            raise AssertionError(
+                f"unexpected tensor.to({dtype}) cast on zero-copy FP32 expand path"
+            )
         return _FakeTensor(
             self.shape, dtype=dtype, is_cuda=self.is_cuda, device=self.device
         )
@@ -90,6 +118,7 @@ class _FakeTensor:
             is_cuda=self.is_cuda,
             device=self.device,
             strides=self._strides[1:],
+            forbid_to=self.forbid_to,
         )
 
 
@@ -240,8 +269,10 @@ def test_custom_ops_lora_init_returns_false_when_ops_missing(monkeypatch) -> Non
     assert custom_ops.ensure_lora_ops_initialized() is False
 
 
-def test_punica_wrapper_guards_and_dispatch(monkeypatch) -> None:
+@pytest.fixture
+def fake_punica_env(monkeypatch):
     recorded: list[tuple[str, tuple, dict]] = []
+    empty_allocs: list[tuple[tuple[int, ...], str, str]] = []
 
     class FakePunicaWrapperGPU:
         def add_shrink(self, *args, **kwargs):
@@ -250,14 +281,22 @@ def test_punica_wrapper_guards_and_dispatch(monkeypatch) -> None:
         def add_expand(self, *args, **kwargs):
             recorded.append(("super.add_expand", args, kwargs))
 
+        def add_lora_embedding(self, *args, **kwargs):
+            recorded.append(("super.add_lora_embedding", args, kwargs))
+
+        def add_lora_logits(self, *args, **kwargs):
+            recorded.append(("super.add_lora_logits", args, kwargs))
+
+    def fake_empty(shape, dtype, device):
+        empty_allocs.append((tuple(shape), dtype, device))
+        return _FakeTensor(shape, dtype=dtype, device=device, forbid_to=True)
+
     fake_torch = types.SimpleNamespace(
         Tensor=_FakeTensor,
         float16="fp16",
         bfloat16="bf16",
         float32="fp32",
-        empty=lambda shape, dtype, device: _FakeTensor(
-            shape, dtype=dtype, device=device
-        ),
+        empty=fake_empty,
     )
     fake_sail_ops = types.SimpleNamespace(
         ppu_bgmv_shrink=lambda *a, **k: recorded.append(("bgmv_shrink", a, k)),
@@ -281,6 +320,7 @@ def test_punica_wrapper_guards_and_dispatch(monkeypatch) -> None:
     wrapper = punica_mod.PunicaWrapperPPU()
     wrapper.is_prefill = False
     wrapper.token_lora_indices = _FakeTensor((4,), dtype="int32")
+    wrapper.sampler_indices = _FakeTensor((2,), dtype="int32")
     wrapper.token_mapping_meta = types.SimpleNamespace(
         no_lora_flag_cpu=_FakeTensor((1,), dtype="bool", is_cuda=False, device="cpu"),
         lora_token_start_loc=[0, 2, 4],
@@ -288,9 +328,21 @@ def test_punica_wrapper_guards_and_dispatch(monkeypatch) -> None:
         active_lora_ids=_FakeTensor((2,), dtype="int32"),
         token_indices_sorted_by_lora_ids=_FakeTensor((4,), dtype="int32"),
     )
+    wrapper.prompt_mapping_meta = types.SimpleNamespace(
+        no_lora_flag_cpu=_FakeTensor((1,), dtype="bool", is_cuda=False, device="cpu"),
+        lora_token_start_loc=[0, 1, 2],
+        num_tokens_per_lora=_FakeTensor((2,), dtype="int32"),
+        active_lora_ids=_FakeTensor((2,), dtype="int32"),
+        token_indices_sorted_by_lora_ids=_FakeTensor((2,), dtype="int32"),
+    )
+    return wrapper, recorded, empty_allocs
+
+
+def test_punica_wrapper_guards_and_zero_copy_fp32_expand(fake_punica_env) -> None:
+    wrapper, recorded, _ = fake_punica_env
 
     x = _FakeTensor((4, 64), dtype="bf16")
-    y_shrink = _FakeTensor((3, 4, 8), dtype="fp32")
+    y_shrink = _FakeTensor((3, 4, 8), dtype="fp32", forbid_to=True)
     lora_a = (
         _FakeTensor((2, 1, 8, 64), dtype="bf16"),
         _FakeTensor((2, 1, 8, 64), dtype="bf16"),
@@ -303,20 +355,23 @@ def test_punica_wrapper_guards_and_dispatch(monkeypatch) -> None:
     )
     y_out = _FakeTensor((4, 64), dtype="bf16")
 
-    # Decode BGMV dispatch (asymmetric 3-slice GQA offsets advance by B width).
+    # Decode BGMV dispatch: zero x.to() cast on FP32 buffer!
     wrapper.add_lora_linear(y_out, x, lora_a, lora_b, 0.5, (32, 16, 16))
     assert [name for name, _, _ in recorded] == ["bgmv_shrink", "bgmv_expand"]
     expand_args = recorded[1][1]
+    assert all(t.dtype == "fp32" for t in expand_args[0])
     assert expand_args[5] == [0, 32, 48]  # slice_offsets
     assert expand_args[6] == [32, 16, 16]  # slice_sizes
 
-    # Prefill SGMV dispatch.
+    # Prefill SGMV dispatch: zero x.to() cast on FP32 y_shrink!
     recorded.clear()
     wrapper.is_prefill = True
     wrapper.add_shrink(y_shrink, x, lora_a, 0.5)
     wrapper.add_expand(y_out, y_shrink, lora_b, (32, 16, 16), offset_start=0)
+    assert y_shrink.to_calls == 0
     assert [name for name, _, _ in recorded] == ["sgmv_shrink", "sgmv_expand"]
     assert recorded[0][1][3] == [0, 2]  # lora_token_start_loc[:-1]
+    assert all(t.dtype == "fp32" for t in recorded[1][1][0])
 
     # Overlapping shrink output view falls back to super().add_shrink.
     recorded.clear()
@@ -324,8 +379,115 @@ def test_punica_wrapper_guards_and_dispatch(monkeypatch) -> None:
     wrapper.add_shrink(aliased_y, x, lora_a[:2], 1.0)
     assert [name for name, _, _ in recorded] == ["super.add_shrink"]
 
+    # Overlapping expand output view falls back to super().add_expand.
+    recorded.clear()
+    aliased_out = _FakeTensor((4, 64), dtype="bf16", strides=(0, 1))
+    wrapper.add_expand(aliased_out, y_shrink, lora_b, (32, 16, 16))
+    assert [name for name, _, _ in recorded] == ["super.add_expand"]
+
     # >3 slices falls back to super().add_shrink.
     recorded.clear()
     y4 = _FakeTensor((4, 4, 8), dtype="fp32")
     wrapper.add_shrink(y4, x, lora_a + (lora_a[0],), 1.0)
     assert [name for name, _, _ in recorded] == ["super.add_shrink"]
+
+
+def test_punica_wrapper_add_lora_embedding_routing_and_fallback(
+    fake_punica_env,
+) -> None:
+    wrapper, recorded, _ = fake_punica_env
+
+    x_emb = _FakeTensor((4, 8), dtype="fp32", forbid_to=True)
+    lora_b = _FakeTensor((2, 1, 64, 8), dtype="bf16")
+    y_emb = _FakeTensor((4, 64), dtype="bf16")
+
+    # Decode BGMV routing via token_lora_indices (zero x.to() cast).
+    wrapper.is_prefill = False
+    wrapper.add_lora_embedding(y_emb, x_emb, lora_b, add_inputs=True, add_input=True)
+    assert x_emb.to_calls == 0
+    assert [name for name, _, _ in recorded] == ["bgmv_expand"]
+    args, kwargs = recorded[0][1], recorded[0][2]
+    assert len(args[0]) == 1 and args[0][0].dtype == "fp32"
+    assert args[3] is wrapper.token_lora_indices
+    assert args[5] == [0]
+    assert args[6] == [64]
+    assert kwargs["add_inputs"] is True
+    assert kwargs["cast_acc_before_add"] is True
+
+    # Prefill SGMV routing via token_mapping_meta.
+    recorded.clear()
+    wrapper.is_prefill = True
+    wrapper.add_lora_embedding(y_emb, x_emb, lora_b, add_inputs=False)
+    assert [name for name, _, _ in recorded] == ["sgmv_expand"]
+    args, kwargs = recorded[0][1], recorded[0][2]
+    assert args[3] == [0, 2]
+    assert args[6] is wrapper.token_mapping_meta.token_indices_sorted_by_lora_ids
+    assert kwargs["add_inputs"] is False
+
+    # Fallback on unsupported output dtype (e.g. fp32).
+    recorded.clear()
+    y_fp32 = _FakeTensor((4, 64), dtype="fp32")
+    wrapper.add_lora_embedding(y_fp32, x_emb, lora_b, add_inputs=True)
+    assert [name for name, _, _ in recorded] == ["super.add_lora_embedding"]
+
+    # Fallback on non-contiguous inner dim.
+    recorded.clear()
+    x_noncontig = _FakeTensor((4, 8), dtype="bf16", strides=(16, 2))
+    wrapper.add_lora_embedding(y_emb, x_noncontig, lora_b, add_inputs=True)
+    assert [name for name, _, _ in recorded] == ["super.add_lora_embedding"]
+
+
+def test_punica_wrapper_add_lora_logits_routing_and_fallback(fake_punica_env) -> None:
+    wrapper, recorded, empty_allocs = fake_punica_env
+
+    x_logits = _FakeTensor((2, 64), dtype="bf16")
+    lora_a = _FakeTensor((2, 1, 8, 64), dtype="bf16")
+    lora_b = _FakeTensor((2, 1, 128, 8), dtype="bf16")
+    y_logits = _FakeTensor((2, 128), dtype="bf16")
+
+    # Decode BGMV routing uses sampler_indices + prompt_mapping_meta.no_lora_flag_cpu
+    # and passes the internal FP32 buffer directly to expand with zero .to() cast.
+    wrapper.is_prefill = False
+    wrapper.add_lora_logits(y_logits, x_logits, lora_a, lora_b, 0.25)
+    assert [name for name, _, _ in recorded] == ["bgmv_shrink", "bgmv_expand"]
+    sh_args = recorded[0][1]
+    ex_args, ex_kwargs = recorded[1][1], recorded[1][2]
+    assert sh_args[3] is wrapper.sampler_indices
+    assert sh_args[4] is wrapper.prompt_mapping_meta.no_lora_flag_cpu
+    assert ex_args[0][0].dtype == "fp32"
+    assert ex_args[3] is wrapper.sampler_indices
+    assert ex_args[4] is wrapper.prompt_mapping_meta.no_lora_flag_cpu
+    assert ex_args[5] == [0]
+    assert ex_args[6] == [128]
+    assert ex_kwargs["add_inputs"] is True
+
+    # Prefill SGMV routing uses prompt_mapping_meta (NOT token_mapping_meta).
+    recorded.clear()
+    wrapper.is_prefill = True
+    wrapper.add_lora_logits(y_logits, x_logits, lora_a, lora_b, 0.25)
+    assert [name for name, _, _ in recorded] == ["sgmv_shrink", "sgmv_expand"]
+    assert recorded[0][1][3] == [0, 1]  # prompt_mapping_meta.lora_token_start_loc[:-1]
+    assert (
+        recorded[0][1][6]
+        is wrapper.prompt_mapping_meta.token_indices_sorted_by_lora_ids
+    )
+    assert recorded[1][1][3] == [0, 1]
+    assert (
+        recorded[1][1][6]
+        is wrapper.prompt_mapping_meta.token_indices_sorted_by_lora_ids
+    )
+
+    # FP32 lm_head output (y.dtype == fp32) falls back to super() with zero
+    # wasted intermediate buffer allocation.
+    recorded.clear()
+    empty_allocs.clear()
+    y_fp32 = _FakeTensor((2, 128), dtype="fp32")
+    wrapper.add_lora_logits(y_fp32, x_logits, lora_a, lora_b, 0.25)
+    assert [name for name, _, _ in recorded] == ["super.add_lora_logits"]
+    assert empty_allocs == []
+
+    # Missing prompt_mapping_meta falls back cleanly.
+    recorded.clear()
+    wrapper.prompt_mapping_meta = None
+    wrapper.add_lora_logits(y_logits, x_logits, lora_a, lora_b, 0.25)
+    assert [name for name, _, _ in recorded] == ["super.add_lora_logits"]

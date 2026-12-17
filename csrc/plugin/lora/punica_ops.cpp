@@ -2,7 +2,6 @@
 // Stable-ABI op bindings for native PPU Multi-LoRA Punica kernels under _ppu_C.
 
 #include "libtorch_stable/torch_utils.h"
-#include "punica_gather_scatter.h"
 #include "punica_ppu.h"
 
 #include <torch/csrc/stable/library.h>
@@ -12,7 +11,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -69,6 +67,25 @@ inline void extract_weight_2d_strides(const torch::stable::Tensor& w,
                   "LoRA weight inner dimension must be contiguous");
   lora_stride = w.stride(0);
   row_stride = w.stride(ndim - 2);
+}
+
+inline void validate_disjoint_expand_slices(const int* slice_offsets,
+                                            const int* slice_sizes,
+                                            int num_slices,
+                                            int H_out) {
+  for (int i = 0; i < num_slices; ++i) {
+    const int64_t lo_i = slice_offsets[i];
+    const int64_t sz_i = slice_sizes[i];
+    STD_TORCH_CHECK(lo_i >= 0 && sz_i > 0 && lo_i + sz_i <= H_out,
+                    "expand slice offset/size out of bounds for y");
+    const int64_t hi_i = lo_i + sz_i;
+    for (int j = 0; j < i; ++j) {
+      const int64_t lo_j = slice_offsets[j];
+      const int64_t hi_j = lo_j + slice_sizes[j];
+      STD_TORCH_CHECK(hi_i <= lo_j || hi_j <= lo_i,
+                      "expand slice ranges overlap in output tensor y");
+    }
+  }
 }
 
 inline void validate_disjoint_shrink_outputs(
@@ -181,12 +198,8 @@ void ppu_bgmv_shrink_op(
     y_row_strides[s] = y_list[s].stride(0);
   }
 
-  if (!add_inputs) {
-    for (auto& yi : y_list) {
-      torch::stable::zero_(yi);
-    }
-  }
-
+  // When !add_inputs, bgmv_shrink_kernel writes exact zeros for inactive/OOB
+  // rows directly in-kernel, eliminating separate zero_() launches.
   const int dev_idx = static_cast<int>(x.get_device_index());
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
   const int status = ppu_punica_bgmv_shrink(
@@ -218,6 +231,8 @@ void ppu_bgmv_expand_slice_op(
                   "invalid slice metadata for ppu_bgmv_expand_slice");
   STD_TORCH_CHECK(y.is_cuda() && y.dim() == 2 && y.stride(1) == 1,
                   "y must be a 2D PPU tensor with contiguous inner dim");
+  STD_TORCH_CHECK(y.stride(0) >= 0 && (y.size(0) <= 1 || y.stride(0) >= y.size(1)),
+                  "y has zero/negative/overlapping row stride");
   check_same_ppu_device(y, lora_indices, "lora_indices");
   const int idx64 = index_is_int64(lora_indices);
   STD_TORCH_CHECK(lora_indices.size(0) >= y.size(0),
@@ -263,6 +278,7 @@ void ppu_bgmv_expand_slice_op(
     offsets_i32[s] = off_i32;
     sizes_i32[s] = sz_i32;
   }
+  validate_disjoint_expand_slices(offsets_i32, sizes_i32, num_slices, H_out);
 
   const int dev_idx = static_cast<int>(y.get_device_index());
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
@@ -323,6 +339,9 @@ void ppu_sgmv_shrink_op(
   const void* w_ptrs[PPU_PUNICA_MAX_SLICES];
   int64_t w_lora_strides[PPU_PUNICA_MAX_SLICES];
   int64_t w_row_strides[PPU_PUNICA_MAX_SLICES];
+  void* y_ptrs[PPU_PUNICA_MAX_SLICES];
+  int64_t y_row_strides[PPU_PUNICA_MAX_SLICES];
+
   for (int s = 0; s < num_slices; ++s) {
     check_same_ppu_device(x, lora_a_list[s], "lora_a_list[s]");
     check_same_ppu_device(x, y_list[s], "y_list[s]");
@@ -338,75 +357,29 @@ void ppu_sgmv_shrink_op(
                         lora_a_list[s].size(ndim - 1) == H,
                     "lora_a_list[s] inner shape must match [R, H]");
     w_ptrs[s] = lora_a_list[s].const_data_ptr();
-  }
-
-  if (!add_inputs) {
-    for (auto& yi : y_list) {
-      torch::stable::zero_(yi);
-    }
+    y_ptrs[s] = y_list[s].mutable_data_ptr();
+    y_row_strides[s] = y_list[s].stride(0);
   }
 
   const int dev_idx = static_cast<int>(x.get_device_index());
   void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
+  const int y_dt = to_punica_dtype(y_st);
 
-  // Padding-safe active-segment gather into contiguous scratch buffer.
-  auto x_sorted =
-      torch::stable::empty({M64, H}, x_st, std::nullopt, x.device());
-  int status = ppu_punica_gather_active_segments(
-      dev_idx, stream, x.const_data_ptr(), x.stride(0),
-      x_sorted.mutable_data_ptr(), x_sorted.stride(0),
-      seg_indptr.const_data_ptr(), seg_lens.const_data_ptr(),
-      lora_indices.const_data_ptr(), token_indices_sorted.const_data_ptr(),
-      idx64, sorted64, num_segs, M, H, static_cast<int>(x.element_size()));
-  STD_TORCH_CHECK(status == PPU_PUNICA_OK,
-                  "ppu_punica_gather_active_segments(x) failed");
-
-  std::vector<torch::stable::Tensor> y_sorted_list;
-  y_sorted_list.reserve(num_slices);
-  void* y_ptrs[PPU_PUNICA_MAX_SLICES];
-  int64_t y_row_strides[PPU_PUNICA_MAX_SLICES];
-
-  for (int s = 0; s < num_slices; ++s) {
-    auto y_sorted =
-        torch::stable::empty({M64, R}, y_st, std::nullopt, y_list[s].device());
-    if (add_inputs) {
-      status = ppu_punica_gather_active_segments(
-          dev_idx, stream, y_list[s].const_data_ptr(), y_list[s].stride(0),
-          y_sorted.mutable_data_ptr(), y_sorted.stride(0),
-          seg_indptr.const_data_ptr(), seg_lens.const_data_ptr(),
-          lora_indices.const_data_ptr(), token_indices_sorted.const_data_ptr(),
-          idx64, sorted64, num_segs, M, R,
-          static_cast<int>(y_list[s].element_size()));
-      STD_TORCH_CHECK(status == PPU_PUNICA_OK,
-                      "ppu_punica_gather_active_segments(y) failed");
-    }
-    y_ptrs[s] = y_sorted.mutable_data_ptr();
-    y_row_strides[s] = y_sorted.stride(0);
-    y_sorted_list.push_back(std::move(y_sorted));
+  if (!add_inputs) {
+    const int zstatus = ppu_punica_zero_slices(
+        dev_idx, stream, y_ptrs, y_row_strides, num_slices, M, R, y_dt);
+    STD_TORCH_CHECK(zstatus == PPU_PUNICA_OK, ppu_punica_last_error());
   }
 
-  status = ppu_punica_sgmv_shrink(
-      dev_idx, stream, x_sorted.const_data_ptr(), x_sorted.stride(0), w_ptrs,
-      w_lora_strides, w_row_strides, y_ptrs, y_row_strides,
-      seg_indptr.const_data_ptr(), seg_lens.const_data_ptr(),
-      lora_indices.const_data_ptr(), idx64, num_segs, num_slices, M, H, R,
-      num_loras, static_cast<float>(scale), add_inputs ? 1 : 0,
-      to_punica_dtype(x_st), to_punica_dtype(y_st));
+  // Direct zero-copy indexed SGMV shrink (no x_sorted/y_sorted scratch or gather/scatter).
+  const int status = ppu_punica_sgmv_shrink_indexed(
+      dev_idx, stream, x.const_data_ptr(), x.stride(0), w_ptrs, w_lora_strides,
+      w_row_strides, y_ptrs, y_row_strides, seg_indptr.const_data_ptr(),
+      seg_lens.const_data_ptr(), lora_indices.const_data_ptr(), idx64, num_segs,
+      num_slices, M, H, R, num_loras, static_cast<float>(scale),
+      add_inputs ? 1 : 0, to_punica_dtype(x_st), y_dt,
+      token_indices_sorted.const_data_ptr(), sorted64);
   STD_TORCH_CHECK(status == PPU_PUNICA_OK, ppu_punica_last_error());
-
-  // Scatter ONLY active segments back into y_list (padding / -1 rows stay
-  // untouched).
-  for (int s = 0; s < num_slices; ++s) {
-    status = ppu_punica_scatter_active_segments(
-        dev_idx, stream, y_sorted_list[s].const_data_ptr(),
-        y_sorted_list[s].stride(0), y_list[s].mutable_data_ptr(),
-        y_list[s].stride(0), seg_indptr.const_data_ptr(),
-        seg_lens.const_data_ptr(), lora_indices.const_data_ptr(),
-        token_indices_sorted.const_data_ptr(), idx64, sorted64, num_segs, M, R,
-        static_cast<int>(y_list[s].element_size()));
-    STD_TORCH_CHECK(status == PPU_PUNICA_OK,
-                    "ppu_punica_scatter_active_segments(y) failed");
-  }
 }
 
 void ppu_sgmv_expand_slice_op(
@@ -434,6 +407,8 @@ void ppu_sgmv_expand_slice_op(
                   "invalid slice metadata for ppu_sgmv_expand_slice");
   STD_TORCH_CHECK(y.is_cuda() && y.dim() == 2 && y.stride(1) == 1,
                   "y must be a 2D PPU tensor with contiguous inner dim");
+  STD_TORCH_CHECK(y.stride(0) >= 0 && (M64 <= 1 || y.stride(0) >= y.size(1)),
+                  "y has zero/negative/overlapping row stride");
   check_same_ppu_device(y, seg_indptr, "seg_indptr");
   check_same_ppu_device(y, seg_lens, "seg_lens");
   check_same_ppu_device(y, lora_indices, "lora_indices");
@@ -458,24 +433,6 @@ void ppu_sgmv_expand_slice_op(
                       token_indices_sorted.size(0) >= M64,
                   "segment metadata shapes are inconsistent");
 
-  const int dev_idx = static_cast<int>(y.get_device_index());
-  void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
-
-  // Gather active rows of y (preserves residual & non-slice columns; skips
-  // padding rows).
-  auto y_sorted =
-      torch::stable::empty({M64, H_out}, y.scalar_type(), std::nullopt, y.device());
-  int status = ppu_punica_gather_active_segments(
-      dev_idx, stream, y.const_data_ptr(), y.stride(0),
-      y_sorted.mutable_data_ptr(), y_sorted.stride(0),
-      seg_indptr.const_data_ptr(), seg_lens.const_data_ptr(),
-      lora_indices.const_data_ptr(), token_indices_sorted.const_data_ptr(),
-      idx64, sorted64, num_segs, M, H_out, static_cast<int>(y.element_size()));
-  STD_TORCH_CHECK(status == PPU_PUNICA_OK,
-                  "ppu_punica_gather_active_segments(y) failed");
-
-  std::vector<torch::stable::Tensor> x_sorted_list;
-  x_sorted_list.reserve(num_slices);
   const void* x_ptrs[PPU_PUNICA_MAX_SLICES];
   int64_t x_row_strides[PPU_PUNICA_MAX_SLICES];
   const void* w_ptrs[PPU_PUNICA_MAX_SLICES];
@@ -494,20 +451,6 @@ void ppu_sgmv_expand_slice_op(
     STD_TORCH_CHECK(lora_b_list[s].scalar_type() == w_st &&
                         lora_b_list[s].size(0) == num_loras,
                     "lora_b_list[s] must match dtype and num_loras");
-    auto x_sorted =
-        torch::stable::empty({M64, R}, x_st, std::nullopt, x_list[s].device());
-    status = ppu_punica_gather_active_segments(
-        dev_idx, stream, x_list[s].const_data_ptr(), x_list[s].stride(0),
-        x_sorted.mutable_data_ptr(), x_sorted.stride(0),
-        seg_indptr.const_data_ptr(), seg_lens.const_data_ptr(),
-        lora_indices.const_data_ptr(), token_indices_sorted.const_data_ptr(),
-        idx64, sorted64, num_segs, M, R,
-        static_cast<int>(x_list[s].element_size()));
-    STD_TORCH_CHECK(status == PPU_PUNICA_OK,
-                    "ppu_punica_gather_active_segments(x) failed");
-    x_ptrs[s] = x_sorted.const_data_ptr();
-    x_row_strides[s] = x_sorted.stride(0);
-    x_sorted_list.push_back(std::move(x_sorted));
     extract_weight_2d_strides(lora_b_list[s], w_lora_strides[s],
                               w_row_strides[s]);
     const int64_t ndim = lora_b_list[s].dim();
@@ -516,31 +459,27 @@ void ppu_sgmv_expand_slice_op(
     STD_TORCH_CHECK(lora_b_list[s].size(ndim - 2) == sz_i32 &&
                         lora_b_list[s].size(ndim - 1) == R,
                     "lora_b_list[s] inner shape must match [slice_size, R]");
+    x_ptrs[s] = x_list[s].const_data_ptr();
+    x_row_strides[s] = x_list[s].stride(0);
     w_ptrs[s] = lora_b_list[s].const_data_ptr();
     offsets_i32[s] = off_i32;
     sizes_i32[s] = sz_i32;
   }
+  validate_disjoint_expand_slices(offsets_i32, sizes_i32, num_slices, H_out);
 
-  status = ppu_punica_sgmv_expand(
+  // Direct zero-copy indexed SGMV expand (supports FP32 x with fused register
+  // rounding into Tensor Core smA; zero scratch allocations or gather/scatter).
+  const int dev_idx = static_cast<int>(y.get_device_index());
+  void* stream = reinterpret_cast<void*>(::get_current_cuda_stream(dev_idx));
+  const int status = ppu_punica_sgmv_expand_indexed(
       dev_idx, stream, x_ptrs, x_row_strides, w_ptrs, w_lora_strides,
-      w_row_strides, y_sorted.mutable_data_ptr(), y_sorted.stride(0), H_out,
+      w_row_strides, y.mutable_data_ptr(), y.stride(0), H_out,
       seg_indptr.const_data_ptr(), seg_lens.const_data_ptr(),
       lora_indices.const_data_ptr(), idx64, num_segs, num_slices, offsets_i32,
       sizes_i32, M, R, num_loras, static_cast<float>(scale), add_inputs ? 1 : 0,
-      cast_acc_before_add ? 1 : 0, to_punica_dtype(x_st),
-      to_punica_dtype(w_st));
+      cast_acc_before_add ? 1 : 0, to_punica_dtype(x_st), to_punica_dtype(w_st),
+      token_indices_sorted.const_data_ptr(), sorted64);
   STD_TORCH_CHECK(status == PPU_PUNICA_OK, ppu_punica_last_error());
-
-  // Scatter ONLY active rows back into y (padding and -1 rows stay bit-exact
-  // untouched).
-  status = ppu_punica_scatter_active_segments(
-      dev_idx, stream, y_sorted.const_data_ptr(), y_sorted.stride(0),
-      y.mutable_data_ptr(), y.stride(0), seg_indptr.const_data_ptr(),
-      seg_lens.const_data_ptr(), lora_indices.const_data_ptr(),
-      token_indices_sorted.const_data_ptr(), idx64, sorted64, num_segs, M,
-      H_out, static_cast<int>(y.element_size()));
-  STD_TORCH_CHECK(status == PPU_PUNICA_OK,
-                  "ppu_punica_scatter_active_segments(y) failed");
 }
 
 }  // namespace
