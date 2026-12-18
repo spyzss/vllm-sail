@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -158,6 +159,13 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 
 inline bool is_aligned_16(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+// Match csrc/upstream/core/utils.hpp (VLLM_BATCH_INVARIANT=1) without static
+// caching so runtime / test env toggles take effect immediately.
+inline bool is_batch_invariant_env() {
+  const char* val = std::getenv("VLLM_BATCH_INVARIANT");
+  return val != nullptr && std::atoi(val) != 0;
 }
 
 // ============================================================================
@@ -582,7 +590,10 @@ int dispatch_typed(
   auto* hidden_out_t = static_cast<T*>(hidden_out);
 
   // Stage 1: stats + optional post step.
-  if (num_tokens <= 3) {
+  // Under VLLM_BATCH_INVARIANT=1, always use the kWarps=4 / kTileM=4 launch
+  // configuration (with num_splits=1) so every batch size shares an identical
+  // floating-point reduction tree.
+  if (!is_batch_invariant_env() && num_tokens <= 3) {
     constexpr int kTileM = 1;
     constexpr int kWarps = 2;
     dim3 const grid(num_tokens, num_splits);
@@ -677,6 +688,9 @@ int ppu_hy_v4_ihc_choose_splits(int num_tokens, int hidden) {
   if (num_tokens <= 0 || hidden <= 0 || (hidden % 64) != 0 ||
       hidden > PPU_HY_V4_IHC_MAX_HIDDEN) {
     return 0;
+  }
+  if (is_batch_invariant_env()) {
+    return 1;
   }
   int const hidden_vecs = hidden / kVec;
   if (num_tokens <= 3) {

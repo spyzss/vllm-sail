@@ -29,6 +29,8 @@ typedef enum {
 
 /**
  * Choose deterministic split-K count for stage-1 statistics reduction.
+ * Returns 1 when VLLM_BATCH_INVARIANT=1 so stage-1 uses a fixed reduction tree
+ * across all batch sizes.
  * Callers allocate a float32 partials workspace of shape
  * [num_tokens, num_splits, PPU_HY_V4_IHC_NUM_STATS].
  */

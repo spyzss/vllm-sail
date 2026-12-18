@@ -210,8 +210,11 @@ def test_hy_v4_ihc_boundary_numeric_parity(
     assert rel_l2 < 2e-4 or one_flip, f"rel_l2={rel_l2}"
 
 
-@pytest.mark.parametrize("num_tokens", [1, 8, 1024])
-def test_hy_v4_ihc_boundary_deterministic_and_batch_invariant(ppu_ihc_ops, num_tokens):
+@pytest.mark.parametrize("num_tokens", [1, 3, 8, 256, 1024])
+def test_hy_v4_ihc_boundary_deterministic_across_split_k(
+    ppu_ihc_ops, monkeypatch, num_tokens
+):
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     residual, x, post, weight, hc_scale, hc_base, norm_weight = _make_inputs(
         num_tokens, 6144, dtype=torch.bfloat16
     )
@@ -234,14 +237,27 @@ def test_hy_v4_ihc_boundary_deterministic_and_batch_invariant(ppu_ihc_ops, num_t
         for a, b in zip(first[:3], again[:3], strict=True):
             assert torch.equal(a, b)
 
-    if num_tokens == 1024:
-        res_long, x_long, post_long, w, sc, bs, nw = _make_inputs(
-            1025, 6144, dtype=torch.bfloat16
-        )
-        long_out = ppu_ihc_ops.hy_v4_ihc_boundary(
-            res_long,
-            x_long,
-            post_long,
+
+@pytest.mark.parametrize("fp8_out", [False, True])
+@pytest.mark.parametrize("with_post", [True, False])
+def test_hy_v4_ihc_boundary_batch_invariant_across_split_k_regimes(
+    ppu_ihc_ops, monkeypatch, fp8_out, with_post
+):
+    """Under VLLM_BATCH_INVARIANT=1, outputs must be bit-identical across all
+    batch sizes that would otherwise pick distinct split-K / warp configs
+    (e.g. M=1, M=3, M=8, M=256 vs M=1024) as well as unaligned slices."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    res_full, x_full, post_full, w, sc, bs, nw = _make_inputs(
+        1024, 6144, dtype=torch.bfloat16
+    )
+    if not with_post:
+        x_full = post_full = None
+
+    def _run(res, xv, pv):
+        return ppu_ihc_ops.hy_v4_ihc_boundary(
+            res,
+            xv,
+            pv,
             w,
             sc,
             bs,
@@ -250,24 +266,42 @@ def test_hy_v4_ihc_boundary_deterministic_and_batch_invariant(ppu_ihc_ops, num_t
             HC_EPS,
             RMS_EPS,
             VARIANCE_EPS,
+            fp8_out=fp8_out,
         )
-        short_out = ppu_ihc_ops.hy_v4_ihc_boundary(
-            res_long[:1024],
-            x_long[:1024],
-            post_long[:1024],
-            w,
-            sc,
-            bs,
-            nw,
-            MAGNITUDE,
-            HC_EPS,
-            RMS_EPS,
-            VARIANCE_EPS,
+
+    ref = _run(res_full, x_full, post_full)
+    # Prefix batches spanning every adaptive split-K regime (M=1, 3, 4, 8, 256)
+    # plus an unaligned single-token slice [5:6] inside a 4-token tile.
+    for start, end in [(0, 1), (0, 3), (0, 4), (0, 8), (0, 256), (5, 6)]:
+        sub = _run(
+            res_full[start:end].contiguous(),
+            x_full[start:end].contiguous() if x_full is not None else None,
+            post_full[start:end].contiguous() if post_full is not None else None,
         )
-        assert torch.equal(long_out[0][:1024], short_out[0])
-        torch.testing.assert_close(
-            long_out[2][:1024], short_out[2], rtol=1e-4, atol=1e-4
-        )
+        assert torch.equal(ref[0][start:end], sub[0]), f"residual mismatch [{start}:{end}]"
+        assert torch.equal(ref[1][start:end], sub[1]), f"hidden mismatch [{start}:{end}]"
+        assert torch.equal(ref[2][start:end], sub[2]), f"post mismatch [{start}:{end}]"
+        if fp8_out:
+            assert ref[3] is not None and sub[3] is not None
+            assert torch.equal(ref[3][0][start:end], sub[3][0]), (
+                f"fp8 hidden mismatch [{start}:{end}]"
+            )
+            assert torch.equal(ref[3][1][start:end], sub[3][1]), (
+                f"fp8 scale mismatch [{start}:{end}]"
+            )
+
+    # Also confirm default adaptive mode across M=1 vs M=1024 stays within
+    # tight FP32 reduction tolerance across distinct split-K regimes.
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    ref_adapt = _run(res_full, x_full, post_full)
+    sub_adapt = _run(
+        res_full[:1].contiguous(),
+        x_full[:1].contiguous() if x_full is not None else None,
+        post_full[:1].contiguous() if post_full is not None else None,
+    )
+    assert torch.equal(ref_adapt[0][:1], sub_adapt[0])
+    torch.testing.assert_close(ref_adapt[1][:1], sub_adapt[1], rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(ref_adapt[2][:1], sub_adapt[2], rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
